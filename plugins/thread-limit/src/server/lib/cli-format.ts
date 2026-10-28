@@ -1,4 +1,4 @@
-import { PluginCliError } from "@bb-kit/core/command";
+import { PluginCliError } from "@get-bb/plugin-sdk";
 import { MAX_LIMIT_VALUE, parseLimitValue } from "../../shared/limits.ts";
 import type { HostView } from "../../shared/configuration.ts";
 

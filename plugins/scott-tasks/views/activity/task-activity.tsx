@@ -10,7 +10,9 @@ import { Tooltip, TooltipContent, TooltipProvider, TooltipTrigger } from "@/comp
 import { cn } from "@/lib/utils";
 import { TasksEditor } from "../../editor/tasks-editor.js";
 import { useBbNavigate } from "@get-bb/plugin-sdk/app";
-import { useMentionItems, useTasksQuery, useTasksRpc } from "../../shell/data.js";
+import { useQuery } from "@tanstack/react-query";
+import { useMentionItems, useTasksRpc } from "../../shell/data.js";
+import { commentsQuery } from "../../shell/query.js";
 import { Lightbox } from "../detail/attachments.js";
 import {
   AttachmentChip,
@@ -27,32 +29,8 @@ import { formatFileSize, formatRelativeTime, splitSystemBody, useNowTick } from 
 import { CommentAuthor } from "./comment-author.js";
 import { CommentProviderAvatar } from "./provider-logo.js";
 
-interface FeedEntry {
-  comment: DisplayComment;
-  attachments: Attachment[];
-}
-
 function useActivityFeed(taskId: string) {
-  return useTasksQuery<FeedEntry[]>(
-    async (rpc) => {
-      const { comments } = await rpc.call("listComments", { taskId });
-      const attachments = await Promise.all(
-        comments.map((comment) =>
-          comment.kind === "system"
-            ? Promise.resolve<Attachment[]>([])
-            : rpc
-                .call("listAttachments", { commentId: comment.id })
-                .then((result) => result.attachments),
-        ),
-      );
-      return comments.map((comment, index) => ({
-        comment,
-        attachments: attachments[index] ?? [],
-      }));
-    },
-    ["comments:changed", "tasks:changed"],
-    [taskId],
-  );
+  return useQuery(commentsQuery(taskId));
 }
 
 type AgentNotificationTarget =
@@ -204,8 +182,8 @@ function SystemEvent({ comment, nowMs }: { comment: Comment; nowMs: number }) {
   );
 }
 
-function CommentCard({ entry, nowMs }: { entry: FeedEntry; nowMs: number }) {
-  const { comment, attachments } = entry;
+function CommentCard({ comment, nowMs }: { comment: DisplayComment; nowMs: number }) {
+  const { attachments } = comment;
   const agent = comment.kind === "agent";
   const navigate = useBbNavigate();
   const [lightbox, setLightbox] = useState<Attachment | null>(null);
@@ -433,11 +411,8 @@ interface TaskActivityProps {
 export function TaskActivity({ taskId }: TaskActivityProps) {
   const feed = useActivityFeed(taskId);
   const nowMs = useNowTick();
-  const entries = useMemo(() => feed.data ?? [], [feed.data]);
-  const notificationTarget = useMemo(
-    () => agentNotificationTarget(entries.map((entry) => entry.comment)),
-    [entries],
-  );
+  const comments = useMemo(() => feed.data ?? [], [feed.data]);
+  const notificationTarget = useMemo(() => agentNotificationTarget(comments), [comments]);
 
   return (
     <section aria-label="Activity">
@@ -446,19 +421,21 @@ export function TaskActivity({ taskId }: TaskActivityProps) {
       <div
         className={cn(
           "relative",
-          entries.length > 0 &&
+          comments.length > 0 &&
             "before:absolute before:bottom-1.5 before:left-[11px] before:top-1.5 before:w-px before:bg-border-hairline",
         )}
       >
-        {feed.error ? <div className="text-xs text-destructive">{feed.error}</div> : null}
-        {entries.length === 0 && !feed.isLoading && !feed.error ? (
+        {feed.error ? (
+          <div className="text-xs text-destructive">{errorMessage(feed.error)}</div>
+        ) : null}
+        {comments.length === 0 && !feed.isLoading && !feed.error ? (
           <div className="text-xs text-muted-foreground">No activity yet.</div>
         ) : null}
-        {entries.map((entry) =>
-          entry.comment.kind === "system" ? (
-            <SystemEvent key={entry.comment.id} comment={entry.comment} nowMs={nowMs} />
+        {comments.map((comment) =>
+          comment.kind === "system" ? (
+            <SystemEvent key={comment.id} comment={comment} nowMs={nowMs} />
           ) : (
-            <CommentCard key={entry.comment.id} entry={entry} nowMs={nowMs} />
+            <CommentCard key={comment.id} comment={comment} nowMs={nowMs} />
           ),
         )}
       </div>

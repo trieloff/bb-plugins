@@ -20,8 +20,14 @@ import { UnityCitationView } from "@bb-plugins/unity-inspector/app";
 import { CompletionSound } from "./completion-sound.tsx";
 import { DevinIcon } from "./devin-branding.tsx";
 import { SendHaptic } from "./send-haptic.tsx";
+import { TodoBanner } from "./rpiv-todo/banner.tsx";
 import { SmartImageCompareDirective } from "./smart-image-compare.tsx";
+import {
+  THREAD_DETAILS_TITLE,
+  ThreadDetailsHeaderAction,
+} from "./thread-details/thread-details.tsx";
 import "./app.css";
+import "./rpiv-todo/style.css";
 import "./timeline-motion/timeline-motion.css";
 import { mountTimelineMotion } from "./timeline-motion/timeline-motion.ts";
 import {
@@ -298,6 +304,11 @@ export default definePluginApp((app) => {
     title: PROBE_GROUP_TITLE,
     component: ThreadActivityProbe,
   });
+  app.slots.experimental_threadHeaderAction({
+    id: "thread-details",
+    title: THREAD_DETAILS_TITLE,
+    component: ThreadDetailsHeaderAction,
+  });
   app.contentScripts.register({
     id: "timeline-motion",
     mount: ({ signal }) => mountTimelineMotion(document, signal),
@@ -308,6 +319,12 @@ export default definePluginApp((app) => {
     run: ({ threadId }) => {
       if (threadId !== null) jumpToLatestEvent(document, threadId);
     },
+  });
+  app.composer.customize({
+    id: "rpiv-todo",
+    // Side chats are ThreadChat composers and report the "thread" scope.
+    scopes: ["thread", "queued-message"],
+    banners: [{ id: "todos", chrome: "card", component: TodoBanner }],
   });
   app.composer.customize({
     id: "send-haptic",

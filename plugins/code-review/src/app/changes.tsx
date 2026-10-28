@@ -1,3 +1,4 @@
+import { PrChecks } from "./checks.tsx";
 import {
   useCallback,
   useEffect,
@@ -8,9 +9,9 @@ import {
   useState,
   useSyncExternalStore,
 } from "react";
-import type { KeyboardEvent, RefObject } from "react";
+import type { ReactNode, RefObject } from "react";
 import { experimental_Icon as Icon } from "@get-bb/plugin-sdk/app";
-import { pluginQueryClient } from "@bb-kit/core/rpc/query";
+import { queryClient } from "./query.ts";
 import type { UseQueryResult } from "@tanstack/react-query";
 import { prKey, sameRevision } from "../shared/schema.ts";
 import type {
@@ -18,33 +19,45 @@ import type {
   ChangedFiles,
   DiffSide,
   Finding,
-  LocalBranch,
+  LocalComparison,
   PullRequest,
+  PrTab,
   ReviewThread,
-  ViewedState,
 } from "../shared/schema.ts";
 import { reviewSubject, useAgentActivity } from "./bb-review.tsx";
 import type { ReviewTarget } from "./bb-review.tsx";
 import { Button } from "./components/ui/button.tsx";
 import { CONTROL_HOVER_TRANSITION } from "./components/ui/motion.ts";
 import { Input } from "./components/ui/input.tsx";
+import { FileExplorer } from "./file-explorer.tsx";
 import { DiffFile, startsFolded } from "./diff-file.tsx";
 import type { DiffStyle } from "./diff-file.tsx";
 import { REVEAL_EVENT } from "./finding.tsx";
 import type { RevealDetail } from "./finding.tsx";
 import { plural } from "./format.ts";
 import { useStoredChoice } from "./hooks/useStoredChoice.ts";
-import { cn, keepInView } from "./lib/utils.ts";
+import { cn } from "./lib/utils.ts";
 import { Loading, Notice, RetryButton, errorText } from "./notice.tsx";
 import { ReviewThreadView } from "./review-thread.tsx";
-import { rpc } from "./rpc.ts";
+import { queryKey, useRpcQuery } from "./rpc.ts";
+import { ReviewLayout } from "./review-layout.tsx";
+import { SyncState } from "./sync-state.tsx";
+import { useBranchReviewed } from "./branch-review.ts";
+import {
+  dismissViewedErrors,
+  useViewedErrors,
+  useViewedToggle,
+  usePrMarks,
+  useBranchMarks,
+} from "./review-marks.ts";
+import type { ReviewMarks } from "./review-marks.ts";
 
 /*
- * The Changes tab: every changed file's diff, with review threads and bb
+ * The review surface: every changed file's diff, with review threads and bb
  * findings inline, a file list to jump around in, and GitHub's per-viewer
  * "Viewed" marks. It scrolls on its own, so the file list and the summary
  * bar stay put while the diffs move. An unpublished branch's tab is the same
- * without what only a pull request has: threads, comments, and Viewed marks.
+ * with local review marks and without GitHub threads or comments.
  */
 
 /** Room left above a card or line the tab scrolls to. */
@@ -114,6 +127,20 @@ function groupByPath<T extends { path: string }>(items: readonly T[]): Map<strin
   return groups;
 }
 
+/** Only a successful file read can establish that a thread has lost its file. */
+function missingFileThreads(
+  ready: boolean,
+  files: readonly ChangedFile[],
+  threads: ReadonlyMap<string, readonly ReviewThread[]>,
+  filter: string,
+) {
+  if (!ready) return [];
+  const changedPaths = new Set(files.map((file) => file.path));
+  return [...threads].filter(
+    ([path]) => !changedPaths.has(path) && matches({ path, previousPath: null }, filter),
+  );
+}
+
 /** A viewed file, a generated one, and one too long to draw at once, start folded. */
 function startsOpen(file: ChangedFile): boolean {
   return file.viewed !== "viewed" && !startsFolded(file);
@@ -156,133 +183,8 @@ function selectedLineIn(card: HTMLElement): Element | null {
 // ── Hooks ────────────────────────────────────────────────────────────────
 
 type LineFocus = { line: number; side: DiffSide };
-type Focus = { path: string; line: LineFocus | null };
-
-/**
- * One file's Viewed writes: its newest click, so an older answer never lands
- * over it, and its last queued write, which the next one waits for. Kept here,
- * not in the tab, so a click after leaving the tab and coming back still waits
- * for the one before. Keyed by {@link viewedKey} and path, and dropped once
- * the last write settles.
- */
-type ViewedQueue = { latest: symbol; tail: Promise<void> };
-const viewedQueues = new Map<string, ViewedQueue>();
-
-/**
- * Viewed marks are GitHub's per user, so one pull request read as two
- * accounts keeps two sets of them, each with its own writes and errors.
- */
-function viewedKey(pr: Pick<PullRequest, "account" | "ref">): string {
-  return `${pr.account.toLowerCase()}:${prKey(pr.ref)}`;
-}
-
-/**
- * Each pull request's Viewed failures as one account, by path. Kept here
- * with the queues, not in the tab, so a write that fails after the tab was
- * left and opened again still says why its box went back. A path's error
- * goes once a write for it succeeds, and the entry once its last error goes.
- */
-const viewedErrors = new Map<string, ReadonlyMap<string, string>>();
-const viewedErrorListeners = new Set<() => void>();
-
-/** Sets one file's Viewed error, or clears it with null. */
-function setViewedError(pull: string, path: string, error: string | null): void {
-  const errors = new Map(viewedErrors.get(pull));
-  if (error !== null) errors.set(path, error);
-  else if (!errors.delete(path)) return;
-  if (errors.size > 0) viewedErrors.set(pull, errors);
-  else viewedErrors.delete(pull);
-  for (const listener of viewedErrorListeners) listener();
-}
-
-function dismissViewedErrors(pull: string): void {
-  if (!viewedErrors.delete(pull)) return;
-  for (const listener of viewedErrorListeners) listener();
-}
-
-function subscribeViewedErrors(listener: () => void): () => void {
-  viewedErrorListeners.add(listener);
-  return () => viewedErrorListeners.delete(listener);
-}
-
-function useViewedErrors(pull: string): ReadonlyMap<string, string> | undefined {
-  return useSyncExternalStore(subscribeViewedErrors, () => viewedErrors.get(pull));
-}
-
-/**
- * Marks a file viewed or not on GitHub. The mark shows at once and the card
- * folds with it, as on GitHub. The answer, GitHub's own state, replaces the
- * guess, and a failure puts the old mark back and says why. Null without a
- * pull request: an unpublished branch has no Viewed marks.
- *
- * A file's writes go one at a time. Two in flight could reach GitHub out of
- * order and leave it opposite to the box, so each click waits for the write
- * before it, and one a newer click has overtaken is never sent.
- */
-function useViewedToggle(pr: PullRequest | null, setOpen: (path: string, open: boolean) => void) {
-  const client = rpc.useClient();
-  const account = pr?.account;
-  const id = pr?.id;
-  const ref = pr?.ref;
-  return useMemo(() => {
-    if (account === undefined || id === undefined || ref === undefined) return null;
-    return (file: ChangedFile, viewed: boolean) => {
-      const queryKey = rpc.changedFiles.queryKey({ account, ref });
-      const write = (state: ViewedState) =>
-        pluginQueryClient.setQueryData<ChangedFiles>(queryKey, (current) =>
-          current
-            ? {
-                ...current,
-                files: current.files.map((each) =>
-                  each.path === file.path ? { ...each, viewed: state } : each,
-                ),
-              }
-            : current,
-        );
-      const pull = viewedKey({ account, ref });
-      const key = `${pull}:${file.path}`;
-      const click = Symbol(file.path);
-      const latest = () => viewedQueues.get(key)?.latest === click;
-
-      // A refetch already in flight would land the old mark over this one.
-      void pluginQueryClient.cancelQueries({ queryKey });
-      write(viewed ? "viewed" : "unviewed");
-      setOpen(file.path, !viewed);
-      const send = async () => {
-        if (!latest()) return;
-        try {
-          const result = await client.setViewed({
-            account,
-            pullRequestId: id,
-            path: file.path,
-            viewed,
-          });
-          setViewedError(pull, file.path, null);
-          if (latest()) write(result.viewed);
-        } catch (error) {
-          if (!latest()) return;
-          write(file.viewed);
-          setOpen(file.path, viewed);
-          setViewedError(
-            pull,
-            file.path,
-            `Could not mark ${file.path} as ${viewed ? "viewed" : "not viewed"}. ${errorText(error)}`,
-          );
-          void pluginQueryClient.invalidateQueries({ queryKey });
-        }
-      };
-      // `send` never throws, so one failed write does not stop the queue.
-      const queued: ViewedQueue = {
-        latest: click,
-        tail: (viewedQueues.get(key)?.tail ?? Promise.resolve()).then(send),
-      };
-      viewedQueues.set(key, queued);
-      void queued.tail.finally(() => {
-        if (viewedQueues.get(key) === queued) viewedQueues.delete(key);
-      });
-    };
-  }, [client, account, id, ref, setOpen]);
-}
+type FileFocus = { path: string; line: LineFocus | null };
+type Focus = FileFocus | { section: PrTab };
 
 /**
  * Takes a fresh "Show in Changes" request for this tab, the moment it mounts
@@ -329,6 +231,19 @@ function usePinFocus(
     const content = list.current;
     if (!focus || !area || !content) return;
     const place = () => {
+      if ("section" in focus) {
+        if (focus.section === "checks") {
+          const checks = area
+            .closest("[data-review-layout]")
+            ?.querySelector<HTMLElement>('[data-cr-section="checks"]');
+          const rail = checks?.closest<HTMLElement>("[data-review-rail-scroll]");
+          if (checks && rail) scrollWithin(rail, checks, 8);
+          return;
+        }
+        const destination = area.querySelector(`[data-cr-section="${focus.section}"]`);
+        if (destination) scrollWithin(area, destination, 12);
+        return;
+      }
       const card = cardFor(content, focus.path);
       if (!card) return;
       const line = focus.line ? selectedLineIn(card) : null;
@@ -338,11 +253,14 @@ function usePinFocus(
       else scrollWithin(area, card, SCROLL_MARGIN_PX);
     };
     place();
+    if ("section" in focus && focus.section === "checks") return;
     const observer = typeof ResizeObserver === "undefined" ? null : new ResizeObserver(place);
     observer?.observe(content);
+    if (area.firstElementChild && area.firstElementChild !== content)
+      observer?.observe(area.firstElementChild);
     // The reader taking over the scroll, or the time running out, lets go.
     const release = () => observer?.disconnect();
-    const timer = window.setTimeout(release, PIN_MS);
+    const timer = "section" in focus ? undefined : window.setTimeout(release, PIN_MS);
     const listening = new AbortController();
     for (const intent of ["wheel", "touchstart", "pointerdown", "keydown"] as const) {
       area.addEventListener(intent, release, { passive: true, signal: listening.signal });
@@ -441,8 +359,8 @@ function useCatchUp(pr: PullRequest, changed: ChangedFiles | undefined): boolean
     if (!behind || count >= CATCH_UP_DELAYS_MS.length) return;
     let live = true;
     const timer = window.setTimeout(async () => {
-      await pluginQueryClient.invalidateQueries({
-        queryKey: rpc.changedFiles.queryKey({ account: pr.account, ref: pr.ref }),
+      await queryClient.invalidateQueries({
+        queryKey: queryKey("changedFiles", { account: pr.account, ref: pr.ref }),
       });
       if (live) setTries({ target, count: count + 1 });
     }, CATCH_UP_DELAYS_MS[count]);
@@ -460,133 +378,231 @@ function useCatchUp(pr: PullRequest, changed: ChangedFiles | undefined): boolean
  */
 function refreshDiff({ account, ref }: Pick<PullRequest, "account" | "ref">): Promise<unknown> {
   return Promise.all(
-    [rpc.pullRequest.queryKey({ account, ref }), rpc.changedFiles.queryKey({ account, ref })].map(
-      (queryKey) => pluginQueryClient.invalidateQueries({ queryKey }, { cancelRefetch: false }),
+    [queryKey("pullRequest", { account, ref }), queryKey("changedFiles", { account, ref })].map(
+      (queryKey) => queryClient.invalidateQueries({ queryKey }, { cancelRefetch: false }),
     ),
   );
 }
 
-// ── The tab ──────────────────────────────────────────────────────────────
+// ── The review surface ────────────────────────────────────────────────────
 
-export function ChangesTab({ pr }: { pr: PullRequest }) {
+type ReviewOverview = { overview: ReactNode; section: PrTab };
+const EMPTY_CHANGED: ChangedFiles = {
+  headRefOid: "",
+  baseRefName: "",
+  comparison: null,
+  files: [],
+};
+
+export function PrReview({ pr, ...page }: { pr: PullRequest } & ReviewOverview) {
   // Filter, folds, and focus belong to one pull request.
-  return <PrChanges key={prKey(pr.ref)} pr={pr} />;
+  return <PrChanges key={prKey(pr.ref)} pr={pr} {...page} />;
 }
 
-function PrChanges({ pr }: { pr: PullRequest }) {
-  const files = rpc.changedFiles.useQuery(
+function PrChanges({ pr, ...page }: { pr: PullRequest } & ReviewOverview) {
+  const files = useRpcQuery(
+    "changedFiles",
     { account: pr.account, ref: pr.ref },
     { staleTime: 30_000 },
   );
   const behind = useCatchUp(pr, files.data);
-  return <Changes target={{ pr }} files={files} behind={behind} />;
+  const marks = usePrMarks(pr);
+  return (
+    <>
+      <SyncState query={files} errorsOnly className="px-3 pt-1" />
+      <Changes target={{ pr }} files={files} behind={behind} marks={marks} {...page} />
+    </>
+  );
 }
 
-/** An unpublished branch's Changes tab: everything `base..head` changes, read in its checkout. */
-export function BranchChangesTab({ branch }: { branch: LocalBranch }) {
-  const files = rpc.localChanges.useQuery(
+/** Everything `base..head` changes, alongside the branch's overview. */
+export function BranchReview({
+  branch,
+  ...page
+}: { branch: LocalComparison & { branch: string } } & ReviewOverview) {
+  const files = useRpcQuery(
+    "localChanges",
     { hostId: branch.hostId, path: branch.path, base: branch.base, head: branch.head },
     { staleTime: 30_000 },
   );
-  return <Changes target={{ branch }} files={files} behind={false} />;
+  const review = useBranchReviewed(branch);
+  const marks = useBranchMarks(branch, review);
+  return (
+    <>
+      <LocalReviewNotices query={review} />
+      <Changes
+        target={{ branch }}
+        files={files}
+        behind={false}
+        marks={marks}
+        waitingForMarks={review.isPending}
+        {...page}
+      />
+    </>
+  );
 }
 
 function Changes({
   target,
   files,
   behind,
+  marks,
+  waitingForMarks = false,
+  ...page
 }: {
   target: ReviewTarget;
   files: UseQueryResult<ChangedFiles, Error>;
-  /** The files are still of an older revision than the pull request. */
+  marks: ReviewMarks | null;
   behind: boolean;
-}) {
+  waitingForMarks?: boolean;
+} & ReviewOverview) {
   const [revealRequest, releaseReveal] = useClaimedReveal();
   const { pr, noun } = reviewSubject(target);
-
-  if (files.isPending) {
-    return <Loading label="Loading changed files…" rows={6} className="p-3" />;
-  }
-  if (files.isError) {
-    return (
-      <div className="p-3">
-        <Notice
-          tone="error"
-          title="Changed files failed to load"
-          action={<RetryButton onRetry={() => void files.refetch()} />}
-        >
-          {errorText(files.error)}
-        </Notice>
-      </div>
+  let status: ReactNode;
+  let changed = files.data;
+  if (files.isPending || waitingForMarks) {
+    status = (
+      <Loading
+        label={waitingForMarks ? "Loading review progress…" : "Loading changed files…"}
+        rows={6}
+      />
     );
-  }
-  if (files.data.files.length === 0) {
-    // A push that reverted every file leaves its threads, drafts among them,
-    // with no card to show them on.
-    return (
-      <div className="h-full min-h-0 overflow-y-auto p-3 [scrollbar-gutter:stable]">
-        {pr && behind ? <BehindNotice pr={pr} className="mb-2" /> : null}
-        <Notice tone="info" title="No changed files">
-          {`This ${noun} does not change any files.`}
-        </Notice>
-        <OrphanThreads pr={pr} groups={[...groupByPath(pr?.threads ?? EMPTY_THREADS)]} />
-      </div>
+    changed = undefined;
+  } else if (files.isLoadingError || (files.isError && !pr)) {
+    changed = undefined;
+    status = (
+      <Notice
+        tone="error"
+        title="Changed files failed to load"
+        action={<RetryButton onRetry={() => void files.refetch()} />}
+      >
+        {errorText(files.error)}
+      </Notice>
+    );
+  } else if (changed?.files.length === 0) {
+    status = (
+      <Notice
+        tone="info"
+        title="No changed files"
+      >{`This ${noun} does not change any files.`}</Notice>
     );
   }
   return (
     <ChangesView
       target={target}
-      changed={files.data}
+      changed={changed ?? EMPTY_CHANGED}
+      status={status}
+      ready={changed !== undefined}
+      pending={files.isPending || waitingForMarks}
+      marks={marks}
       behind={behind}
-      revealRequest={revealRequest}
+      revealRequest={changed ? revealRequest : null}
       releaseReveal={releaseReveal}
+      {...page}
     />
   );
+}
+
+/** Review-local choices reset for a new branch range without replacing the page's scroll area. */
+function useReviewState(target: ReviewTarget, section: PrTab) {
+  const [filter, setFilter] = useState("");
+  const [openState, setOpenState] = useState<Readonly<Record<string, boolean>>>({});
+  const [focus, setFocus] = useState<Focus | null>(() => ({ section }));
+  const [current, setCurrent] = useState<string | null>(null);
+
+  const previousSection = useRef(section);
+  useLayoutEffect(() => {
+    if (previousSection.current === section) return;
+    previousSection.current = section;
+    // A finding may arrive before the host delivers its /changes route.
+    setFocus((current) =>
+      section === "changes" && current && !("section" in current) ? current : { section },
+    );
+  }, [section]);
+  const fileFocus = focus && !("section" in focus) ? focus : null;
+  const branchRevision = target.branch ? `${target.branch.base}:${target.branch.head}` : null;
+  const [previousRevision, setPreviousRevision] = useState(branchRevision);
+  if (previousRevision !== branchRevision) {
+    setPreviousRevision(branchRevision);
+    setFilter("");
+    setOpenState({});
+    setFocus(null);
+    setCurrent(null);
+  }
+
+  return {
+    filter,
+    setFilter,
+    openState,
+    setOpenState,
+    focus,
+    setFocus,
+    fileFocus,
+    current,
+    setCurrent,
+  };
 }
 
 function ChangesView({
   target,
   changed,
+  marks,
   behind,
   revealRequest,
   releaseReveal,
+  overview,
+  section = "summary",
+  status,
+  ready,
+  pending,
 }: {
+  pending: boolean;
+  status: ReactNode;
+  ready: boolean;
   target: ReviewTarget;
   changed: ChangedFiles;
+  marks: ReviewMarks | null;
   /** The files are still of an older revision than the pull request. */
   behind: boolean;
   revealRequest: RevealRequest | null;
   releaseReveal: () => void;
-}) {
+} & ReviewOverview) {
   const { pr, noun } = reviewSubject(target);
   const activity = useAgentActivity(target);
-  const [filter, setFilter] = useState("");
-  const [openState, setOpenState] = useState<Readonly<Record<string, boolean>>>({});
-  const [focus, setFocus] = useState<Focus | null>(null);
-  const [current, setCurrent] = useState<string | null>(null);
+  const {
+    filter,
+    setFilter,
+    openState,
+    setOpenState,
+    focus,
+    setFocus,
+    fileFocus,
+    current,
+    setCurrent,
+  } = useReviewState(target, section);
   const [railOpen, setRailOpen] = useState(true);
   const [diffStyle, setDiffStyle] = useStoredChoice("diff-style", DIFF_STYLES, "unified");
   const scroller = useRef<HTMLDivElement>(null);
   const list = useRef<HTMLDivElement>(null);
+  const reviewLabel = marks?.label ?? "Reviewed";
 
-  const all = useMemo(() => readingOrder(changed.files), [changed.files]);
+  const all = useMemo(
+    () => readingOrder(marks ? marks.files(changed.files) : changed.files),
+    [changed.files, marks],
+  );
   const shown = useMemo(() => all.filter((file) => matches(file, filter)), [all, filter]);
   const shownPaths = useMemo(() => shown.map((file) => file.path), [shown]);
   const threads = pr?.threads ?? EMPTY_THREADS;
   const threadsByPath = useMemo(() => groupByPath(threads), [threads]);
   // Threads on a path no card has: a later push reverted or renamed the file.
-  const orphans = useMemo(() => {
-    const changedPaths = new Set(all.map((file) => file.path));
-    return [...threadsByPath].filter(
-      ([path]) => !changedPaths.has(path) && matches({ path, previousPath: null }, filter),
-    );
-  }, [all, threadsByPath, filter]);
+  const orphans = useMemo(
+    () => missingFileThreads(ready, all, threadsByPath, filter),
+    [ready, all, threadsByPath, filter],
+  );
   const review = activity.data?.latestReview ?? null;
   const findingsByPath = useMemo(() => groupByPath(review?.findings ?? []), [review]);
   // A review of another head, or of the same head against another base, saw other lines.
-  const findingsStale =
-    review !== null &&
-    (review.headRefOid !== changed.headRefOid || review.baseRefName !== changed.baseRefName);
+  const findingsStale = review !== null && !sameRevision(review, changed);
   const isOpen = (file: ChangedFile) => openState[file.path] ?? startsOpen(file);
   const anyOpen = shown.some(isOpen);
 
@@ -596,9 +612,9 @@ function ChangesView({
       if (!open) holdFolding(path);
       setOpenState((state) => ({ ...state, [path]: open }));
     },
-    [holdFolding],
+    [holdFolding, setOpenState],
   );
-  const onViewedChange = useViewedToggle(pr, setOpen);
+  const onViewedChange = useViewedToggle(marks, setOpen);
   const reveal = useCallback(
     (path: string, line: LineFocus | null) => {
       const file = all.find((each) => each.path === path);
@@ -608,86 +624,124 @@ function ChangesView({
       setCurrent(path);
       setFocus({ path, line });
     },
-    [all, filter, setOpen],
+    [all, filter, setOpen, setFilter, setCurrent, setFocus],
   );
   useRevealRequest(revealRequest, releaseReveal, reveal);
   usePinFocus(scroller, list, focus);
   useCurrentFile(scroller, list, shownPaths, setCurrent);
+  const toggleAll = () =>
+    setOpenState((state) => ({
+      ...state,
+      ...Object.fromEntries(shownPaths.map((path) => [path, !anyOpen])),
+    }));
 
   return (
-    <div className="@container/changes flex h-full min-h-0 min-w-0">
-      <FilePanel
-        open={railOpen}
-        filter={filter}
-        onFilter={setFilter}
-        files={shown}
-        total={all.length}
-        current={current}
-        threadsByPath={threadsByPath}
-        onSelect={reveal}
-        onViewedChange={onViewedChange}
-      />
-      <div className="flex min-h-0 min-w-0 flex-1 flex-col">
+    <ReviewLayout
+      hasFiles={Boolean(pr) || !ready || all.length > 0}
+      scroller={scroller}
+      overview={overview}
+      rail={
+        <FilePanel
+          pr={pr}
+          open={railOpen}
+          pending={pending}
+          filter={filter}
+          onFilter={setFilter}
+          files={shown}
+          total={all.length}
+          current={current}
+          onSelect={reveal}
+          reveal={fileFocus}
+          threadsByPath={threadsByPath}
+        />
+      }
+      toolbar={
         <Toolbar
           railOpen={railOpen}
           onToggleRail={() => setRailOpen((open) => !open)}
-          viewed={pr ? all.filter((file) => file.viewed === "viewed").length : null}
+          viewed={ready && marks ? all.filter((file) => file.viewed === "viewed").length : null}
+          reviewLabel={reviewLabel}
+          fresh={!marks?.loadError}
           total={all.length}
           findingsStale={findingsStale}
           diffStyle={diffStyle}
           onDiffStyle={setDiffStyle}
           anyOpen={anyOpen}
-          onToggleAll={
-            shown.length === 0
-              ? null
-              : () =>
-                  setOpenState((state) => ({
-                    ...state,
-                    ...Object.fromEntries(shownPaths.map((path) => [path, !anyOpen])),
-                  }))
-          }
+          onToggleAll={shown.length === 0 ? null : toggleAll}
         />
-        <PullRequestNotices pr={pr} behind={behind} />
-        <div
-          ref={scroller}
-          data-cr-scroll
-          className="min-h-0 flex-1 overflow-y-auto [scrollbar-gutter:stable]"
-        >
-          <div ref={list} className="flex flex-col gap-2 p-2 pb-8">
-            {shown.length === 0 ? (
-              <Notice tone="info" title="No files match">
-                {`Nothing in this ${noun} matches “${filter.trim()}”.`}
-              </Notice>
-            ) : null}
-            {shown.map((file) => (
-              <DiffFile
-                key={file.path}
-                pr={pr}
-                file={file}
-                headRefOid={changed.headRefOid}
-                baseRefName={changed.baseRefName}
-                threads={threadsByPath.get(file.path) ?? EMPTY_THREADS}
-                findings={findingsByPath.get(file.path) ?? EMPTY_FINDINGS}
-                findingsStale={findingsStale}
-                open={isOpen(file)}
-                diffStyle={diffStyle}
-                focus={focus?.path === file.path ? focus.line : null}
-                onOpenChange={setOpen}
-                onViewedChange={onViewedChange}
-              />
-            ))}
-            <OrphanThreads pr={pr} groups={orphans} />
-          </div>
-        </div>
+      }
+      notices={
+        <>
+          <PullRequestNotices pr={pr} behind={behind} />
+          {marks ? <ViewedErrors pull={marks.errorKey} /> : null}
+        </>
+      }
+    >
+      <div ref={list} className="flex flex-col gap-2 p-2 pb-8">
+        {status}
+        <MatchesNotice count={shown.length} total={all.length} noun={noun} filter={filter} />
+        {shown.map((file) => (
+          <DiffFile
+            key={file.path}
+            pr={pr}
+            file={file}
+            headRefOid={changed.headRefOid}
+            baseRefName={changed.baseRefName}
+            threads={threadsByPath.get(file.path) ?? EMPTY_THREADS}
+            findings={findingsByPath.get(file.path) ?? EMPTY_FINDINGS}
+            findingsStale={findingsStale}
+            open={isOpen(file)}
+            diffStyle={diffStyle}
+            focus={fileFocus?.path === file.path ? fileFocus.line : null}
+            onOpenChange={setOpen}
+            onViewedChange={onViewedChange}
+            reviewLabel={reviewLabel}
+            // A cache written before previews existed has no comparison.
+            comparison={changed.comparison ?? null}
+          />
+        ))}
+        <OrphanThreads pr={pr} groups={orphans} />
       </div>
+    </ReviewLayout>
+  );
+}
+
+function MatchesNotice({
+  count,
+  total,
+  noun,
+  filter,
+}: {
+  count: number;
+  total: number;
+  noun: string;
+  filter: string;
+}) {
+  if (total === 0 || count > 0) return null;
+  return (
+    <Notice
+      tone="info"
+      title="No files match"
+    >{`Nothing in this ${noun} matches “${filter.trim()}”.`}</Notice>
+  );
+}
+
+function LocalReviewNotices({ query }: { query: ReturnType<typeof useBranchReviewed> }) {
+  if (!query.isError) return null;
+  return (
+    <div className="p-2">
+      <Notice
+        tone="error"
+        title="Review progress could not load"
+        action={<RetryButton onRetry={() => void query.refetch()} />}
+      >
+        {errorText(query.error)}
+      </Notice>
     </div>
   );
 }
 
-/**
- * Says the diff is of an older revision than the pull request, after every
- * try to read it again came back as old, and offers to read both once more.
- */
+/** Offers a fresh read after every attempt to catch up to the PR failed. */
 function BehindNotice({ pr, className }: { pr: PullRequest; className?: string }) {
   return (
     <Notice
@@ -721,7 +775,6 @@ function PullRequestNotices({ pr, behind }: { pr: PullRequest | null; behind: bo
           <BehindNotice pr={pr} />
         </div>
       ) : null}
-      <ViewedErrors pull={viewedKey(pr)} />
     </>
   );
 }
@@ -755,34 +808,54 @@ function ViewedErrors({ pull }: { pull: string }) {
 
 /** The left column: the filter, then the file list. Wide panes only. */
 function FilePanel({
+  pr,
   open,
+  pending,
   filter,
   onFilter,
   files,
   total,
-  ...rail
+  current,
+  onSelect,
+  reveal,
+  threadsByPath,
 }: {
+  pr: PullRequest | null;
+  reveal: FileFocus | null;
+  threadsByPath: ReadonlyMap<string, readonly ReviewThread[]>;
   open: boolean;
+  pending: boolean;
   filter: string;
   onFilter: (filter: string) => void;
   files: readonly ChangedFile[];
   total: number;
   current: string | null;
-  threadsByPath: ReadonlyMap<string, readonly ReviewThread[]>;
   onSelect: (path: string, line: null) => void;
-  onViewedChange: ((file: ChangedFile, viewed: boolean) => void) | null;
 }) {
+  const threadCounts = useMemo(
+    () => new Map([...threadsByPath].map(([path, threads]) => [path, threads.length])),
+    [threadsByPath],
+  );
   return (
     <nav
-      aria-label="Changed files"
+      aria-label={pr ? "Files and checks" : "Changed files"}
       className={cn(
-        "hidden w-64 shrink-0 flex-col border-r border-border",
-        open && "@3xl/changes:flex",
+        "shrink-0 flex-col border-border",
+        pr
+          ? "flex max-h-64 w-full border-b @3xl/changes:max-h-none @3xl/changes:w-64 @3xl/changes:border-r @3xl/changes:border-b-0"
+          : "hidden w-64 border-r",
+        !pr && open && "@3xl/changes:flex",
       )}
     >
-      <div className="flex flex-col gap-1.5 border-b border-border p-2">
+      <div
+        className={cn(
+          "hidden flex-col gap-1.5 border-b border-border p-2",
+          open && "@3xl/changes:flex",
+        )}
+      >
         <Input
           type="search"
+          disabled={pending}
           value={filter}
           onChange={(event) => onFilter(event.target.value)}
           placeholder="Filter files"
@@ -795,7 +868,27 @@ function FilePanel({
           </p>
         ) : null}
       </div>
-      <FileRail files={files} {...rail} />
+      <div data-review-rail-scroll className="flex min-h-0 flex-1 flex-col overflow-y-auto">
+        <div className={cn("hidden min-h-36 flex-1 flex-col", open && "@3xl/changes:flex")}>
+          {pending ? (
+            <Loading label="Loading files…" rows={8} className="p-3" />
+          ) : (
+            <FileExplorer
+              files={files}
+              current={current}
+              onSelect={onSelect}
+              filtering={filter.trim().length > 0}
+              reveal={reveal}
+              threadsByPath={threadCounts}
+            />
+          )}
+        </div>
+        {pr ? (
+          <div className="shrink-0 border-t border-border p-2">
+            <PrChecks pr={pr} />
+          </div>
+        ) : null}
+      </div>
     </nav>
   );
 }
@@ -811,10 +904,12 @@ function Toolbar({
   onDiffStyle,
   anyOpen,
   onToggleAll,
+  reviewLabel,
+  fresh,
 }: {
   railOpen: boolean;
   onToggleRail: () => void;
-  /** How many files are marked viewed. Null where there are no marks: an unpublished branch. */
+  /** Null until review marks are available. */
   viewed: number | null;
   total: number;
   findingsStale: boolean;
@@ -823,6 +918,8 @@ function Toolbar({
   anyOpen: boolean;
   /** Null when no file is shown to fold or open. */
   onToggleAll: (() => void) | null;
+  reviewLabel: string;
+  fresh: boolean;
 }) {
   return (
     <div className="flex min-h-9 shrink-0 flex-wrap items-center gap-x-3 gap-y-1 border-b border-border px-2 py-1">
@@ -840,12 +937,15 @@ function Toolbar({
         <Icon name="PanelLeft" className="size-3.5" aria-hidden />
       </button>
       {viewed === null ? (
-        <span className="tabular-nums">{plural(total, "file")}</span>
+        <span className="tabular-nums">{total === 0 ? "Changes" : plural(total, "file")}</span>
       ) : (
         <span className="flex items-center gap-2 tabular-nums">
           <span>
-            {viewed} of {plural(total, "file")} viewed
+            {viewed} of {plural(total, "file")} {reviewLabel.toLowerCase()}
           </span>
+          {fresh && viewed === total && total > 0 ? (
+            <span className="text-success">Ready</span>
+          ) : null}
           <span aria-hidden className="h-1 w-20 overflow-hidden rounded-full bg-secondary">
             <span
               className="block h-full rounded-full bg-success transition-[width] duration-200 motion-reduce:transition-none"
@@ -936,121 +1036,5 @@ function OrphanThreads({
         </section>
       ))}
     </section>
-  );
-}
-
-// ── File list ────────────────────────────────────────────────────────────
-
-/** Up and Down walk the rows, so a long list is not a hundred Tab presses. */
-function walkRows(event: KeyboardEvent<HTMLButtonElement>): void {
-  if (event.key !== "ArrowDown" && event.key !== "ArrowUp") return;
-  const list = event.currentTarget.closest("ul");
-  if (!list) return;
-  const rows = [...list.querySelectorAll<HTMLElement>("[data-rail-path]")];
-  const index = rows.indexOf(event.currentTarget);
-  event.preventDefault();
-  rows[
-    Math.max(0, Math.min(rows.length - 1, index + (event.key === "ArrowDown" ? 1 : -1)))
-  ]?.focus();
-}
-
-/**
- * Every shown file: its Viewed box (on a pull request), name, comment count,
- * and line counts. A row scrolls the diff to its file, and the current
- * file's row stays in view.
- */
-function FileRail({
-  files,
-  current,
-  threadsByPath,
-  onSelect,
-  onViewedChange,
-}: {
-  files: readonly ChangedFile[];
-  current: string | null;
-  threadsByPath: ReadonlyMap<string, readonly ReviewThread[]>;
-  onSelect: (path: string, line: null) => void;
-  onViewedChange: ((file: ChangedFile, viewed: boolean) => void) | null;
-}) {
-  const list = useRef<HTMLUListElement>(null);
-  useEffect(() => {
-    const container = list.current;
-    if (!container || !current) return;
-    for (const row of container.querySelectorAll<HTMLElement>("[data-rail-path]")) {
-      if (row.dataset.railPath === current) keepInView(container, row);
-    }
-  }, [current]);
-  return (
-    <ul ref={list} className="flex min-h-0 flex-1 flex-col gap-px overflow-y-auto p-1.5">
-      {files.map((file) => {
-        const slash = file.path.lastIndexOf("/");
-        const name = file.path.slice(slash + 1);
-        const folder = slash === -1 ? "" : file.path.slice(0, slash);
-        const threads = threadsByPath.get(file.path)?.length ?? 0;
-        const viewed = file.viewed === "viewed";
-        const isCurrent = file.path === current;
-        return (
-          <li
-            key={file.path}
-            className={cn(
-              "flex h-7 shrink-0 items-center gap-1.5 rounded-md px-1.5 hover:bg-state-hover",
-              isCurrent && "bg-surface-selected hover:bg-surface-selected",
-            )}
-          >
-            {onViewedChange ? (
-              <input
-                type="checkbox"
-                className="size-3.5 shrink-0 cursor-pointer accent-primary"
-                checked={viewed}
-                aria-label={`Viewed ${file.path}`}
-                onChange={(event) => onViewedChange(file, event.target.checked)}
-              />
-            ) : null}
-            <button
-              type="button"
-              data-rail-path={file.path}
-              className="flex min-w-0 flex-1 cursor-pointer items-baseline gap-1.5 text-left focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring rounded-sm"
-              title={file.path}
-              aria-current={isCurrent ? "location" : undefined}
-              onClick={() => onSelect(file.path, null)}
-              onKeyDown={walkRows}
-            >
-              <span
-                className={cn(
-                  "max-w-full shrink-0 truncate font-medium",
-                  viewed && "text-muted-foreground",
-                )}
-                translate="no"
-              >
-                {name}
-              </span>
-              {folder ? (
-                <span
-                  dir="rtl"
-                  className="min-w-0 truncate text-[11px] text-subtle-foreground"
-                  translate="no"
-                >
-                  {`\u200e${folder}`}
-                </span>
-              ) : null}
-            </button>
-            {threads > 0 ? (
-              <span
-                className="inline-flex shrink-0 items-center gap-0.5 text-[11px] text-muted-foreground tabular-nums"
-                title={plural(threads, "comment thread")}
-              >
-                <Icon name="MessageSquare" className="size-3" aria-hidden />
-                {threads}
-                <span className="sr-only"> comment threads</span>
-              </span>
-            ) : null}
-            <span className="shrink-0 text-[11px] tabular-nums">
-              <span className="text-diff-added">+{file.additions}</span>{" "}
-              <span className="text-diff-removed">−{file.deletions}</span>
-            </span>
-          </li>
-        );
-      })}
-    </ul>
   );
 }

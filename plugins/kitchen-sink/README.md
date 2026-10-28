@@ -9,7 +9,7 @@
 
 **Scott's kitchen sink of personal bb surfaces: composer commands, provider branding, and Smart Embeds.**
 
-![bb 0.41+](https://img.shields.io/badge/bb-0.41%2B-88C0D0?style=flat-square)
+![bb 0.47+](https://img.shields.io/badge/bb-0.47%2B-88C0D0?style=flat-square)
 
 </div>
 
@@ -33,6 +33,20 @@ Kitchen Sink fades thread switches and smooths automatic timeline scrolling. A
 to its live tail. See
 [thread switching and scrolling](src/app/timeline-motion/README.md) for behavior and limitations.
 
+## RPIV task list
+
+Kitchen Sink includes the [RPIV Todo renderer](https://github.com/ZhenHuangLab/bb-rpiv-todo-renderer)
+by ZhenHuangLab, adapted under its [MIT license](src/app/rpiv-todo/LICENSE).
+It shows a collapsible task list above thread, queued-message, and side-chat
+composers, with completion counts and the current task first. The agent needs
+`@juicesharp/rpiv-todo` installed in Pi; Kitchen Sink only renders its `todo` calls.
+
+The list replays successful, completed tool calls from server-stored events. It
+refreshes while running and on reconnect, keeps saved tasks visible when offline,
+and reads long histories in bounded batches. It never contacts the checkout host.
+Turn off **Expand RPIV task list when opening a thread** in Kitchen Sink settings
+to start collapsed. Transcript tool cards retain BB's standard rendering.
+
 ## Smart Embeds
 
 Smart Embeds render project evidence inside assistant messages through BB’s host-owned diff renderer:
@@ -42,8 +56,8 @@ Smart Embeds render project evidence inside assistant messages through BB’s ho
 
 Citations use the message thread's current workspace and refresh when it changes. They do not represent historical snapshots. Add `workspace="bb-plugins"` to cite or diff a different workspace — a project name or id, an `env_` id, or a `thr_` id. When a citation path is missing from the thread's workspace, known project checkouts are probed: the containing thread's project wins outright, a single foreign hit resolves, and several hits fail closed with the candidate names. Turn diffs and patches never leave their thread. Unity object IDs retain their precision, local references resolve names, and prefab overrides show target/property paths. Malformed or unsupported assets fall back to YAML. This is a serialized property inspector, not a rendered 3D preview.
 
-- Agents are instructed never to embed diffs of the current turn's own changes. Last Turn already renders those below the final response. `smart-diff` is reserved for answering a user's question that cites an existing commit (`source="commit"` with a full SHA); `smart-patch` covers unapplied proposals.
-- `::smart-diff{path="src/example.ts"}` reads the containing message’s recorded turn patch. Use it only when that exact turn has a recorded patch containing the file. File edits, commits, and the Last Turn inspector do not establish that a recording exists.
+- Agents hand off committed work with the Review plugin's `code_review_share_changes` tool when available. Relevant file diffs use `smart-diff` with `source="commit"` and a verified full SHA; `smart-patch` covers unapplied proposals. Uncommitted edits are not displayed automatically.
+- `::smart-diff{path="src/example.ts"}` reads the containing message’s recorded turn patch. Use it only when that exact turn has a recorded patch containing the file. File edits and commits do not establish that a recording exists.
 - `::smart-diff{path="src/example.ts" source="commit" sha="FULL_40_CHARACTER_SHA"}` selects one exact commit, including a shipped commit still available in the repository.
 - `::smart-diff{path="src/example.ts" source="workspace"}` captures branch plus uncommitted changes at first display. This is the previous workspace behavior, now explicit because it cannot identify an old message’s changes after shipping.
 - `::smart-patch{file="proposal.patch"}` reads a proposal from thread storage. It can also preserve a scoped change snapshot. All files render separately. Optional `path` selects the new or previous name. Select one file before using `start`/`end` ranges.
@@ -58,7 +72,7 @@ Missing recorded turn patches, missing commits, truncated input, ambiguous repea
 
 `@pierre/diffs` supplies `getSingularPatch` and patch boundary constants for parsing file identity and renames. It does not recover Git history. BB’s public `threads.events.list` supplies recorded turn patches, `environments.diff` supplies `commit` and `all` targets, and `threads.storageLocation` plus root-confined `files.read` supplies proposals. `environments.diffFile` can load old/new commit contents, but is unnecessary for patch-only evidence and is not used to guess historical context. The app uses `experimental_Diff`, preserving BB’s theme and diff-renderer routing.
 
-Recorded changes still appear automatically in Last Turn, including the Unity before/after inspector. Smart Code continues to show current Unity values. Clicking a citation filename opens the workspace file.
+Review cards link to committed branch or pull request changes. Smart Code shows current Unity values. Clicking a citation filename opens the workspace file.
 
 ### Before/after images
 
@@ -70,7 +84,7 @@ Add `annotations='[{"x":72,"y":38,"label":"Background removed","side":"after"}]'
 
 ## Inline visualizations
 
-`::inline-vis` moved to its own plugin, [`scott-inline-vis`](../scott-inline-vis/README.md), so its lineage from bb's forkable built-in stays clean.
+`::inline-vis` moved out of this plugin and was later retired; the [`html`](../html/README.md) plugin's `html_render` pages replace it.
 
 ## Add a command
 
@@ -82,9 +96,10 @@ Append a `PluginMentionProviderRegistration` to `mentionProviders` in `src/serve
 
 ## Turn completion sound
 
-Kitchen Sink plays a sound in your browser when a thread becomes idle, so you
+Kitchen Sink plays a sound in your browser when a top-level thread becomes idle, so you
 hear it on the machine you are using, wherever the BB server runs. It also plays
-while the thread is focused or the tab is in the background.
+while the thread is focused or the tab is in the background. Subthread completion
+stays silent.
 
 - **Sound:** Cursor's completion sound, the asset the retired Notify plugin used.
   The server reads it from any connected machine with Cursor at

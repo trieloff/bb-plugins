@@ -1,4 +1,5 @@
 // @vitest-environment jsdom
+import type { ExperimentalTabRegistration } from "@get-bb/plugin-sdk";
 import { act, cleanup, fireEvent, waitFor, within } from "@testing-library/react";
 import { StrictMode } from "react";
 import { DOMParser as ProseMirrorDOMParser } from "@tiptap/pm/model";
@@ -6,9 +7,17 @@ import { afterEach, beforeEach, describe, expect, it, onTestFinished, vi } from 
 import { loadPluginApp, renderSlot, type RenderSlotOptions } from "@get-bb/plugin-sdk/testing/app";
 
 const app = await loadPluginApp(() => import("./app"));
+const { clearNotebookStores } = await import("./app");
 const docsRegistration = app.navPanels[0];
 if (!docsRegistration) throw new Error("Docs navigation panel was not registered");
-const navigationView = docsRegistration.fixedTabs?.[0];
+const navigationView = app.tabs.find(
+  (
+    tab,
+  ): tab is Extract<
+    ExperimentalTabRegistration,
+    { context: { kind: "nav-panel" }; availability: "fixed" }
+  > => tab.context.kind === "nav-panel" && tab.availability === "fixed" && tab.id === "navigation",
+);
 if (!navigationView) throw new Error("Docs navigation tab was not registered");
 const navigationRegistration = {
   ...docsRegistration,
@@ -25,6 +34,7 @@ const rangeGetClientRectsDescriptor = Object.getOwnPropertyDescriptor(
 
 beforeEach(() => {
   localStorage.clear();
+  clearNotebookStores();
   vi.stubGlobal(
     "ResizeObserver",
     class {
@@ -256,7 +266,32 @@ describe("Docs nav panel", () => {
     );
     await slot.findByText("Select a note or HTML page.");
     expect(slot.navigateCalls).toEqual([]);
-    expect(localStorage.getItem("bb-plugin-scott-docs:last-document")).toBeNull();
+    expect(localStorage.getItem("bb-plugin-scott-docs:last-document")).toBe("personal");
+  });
+
+  it("remembers the last vault and restores it after a cold reopen", async () => {
+    const slot = renderSlot(
+      docsRegistration,
+      { subPath: "work" },
+      { rpc: { listNotes: () => listNotesResultForVault("work", "plan.md", "Plan") } },
+    );
+    await slot.findByText("Select a note or HTML page.");
+    expect(localStorage.getItem("bb-plugin-scott-docs:last-document")).toBe("work");
+    cleanup();
+    clearNotebookStores();
+
+    const reopened = renderSlot(
+      docsRegistration,
+      { subPath: "" },
+      { rpc: { listNotes: () => listNotesResult([]) } },
+    );
+    await waitFor(() =>
+      expect(reopened.navigateCalls).toContainEqual({
+        method: "toPluginPanel",
+        path: "docs",
+        options: { subPath: "work", replace: true },
+      }),
+    );
   });
 
   it("ignores malformed saved locations", async () => {
@@ -268,6 +303,35 @@ describe("Docs nav panel", () => {
     );
     await slot.findByText("Select a note or HTML page.");
     expect(slot.navigateCalls).toEqual([]);
+  });
+
+  it("lets readers recover when the remembered vault was removed", async () => {
+    const slot = renderSlot(
+      docsRegistration,
+      { subPath: "gone" },
+      {
+        rpc: {
+          listNotes: () => {
+            throw new Error("Unknown vault: gone");
+          },
+        },
+      },
+    );
+    fireEvent.click(await slot.findByRole("button", { name: "Browse default vault" }));
+    expect(localStorage.getItem("bb-plugin-scott-docs:last-document")).toBeNull();
+    expect(slot.navigateCalls).toContainEqual({
+      method: "toPluginPanel",
+      path: "docs",
+      options: { subPath: "", replace: true },
+    });
+    cleanup();
+    const reopened = renderSlot(
+      docsRegistration,
+      { subPath: "" },
+      { rpc: { listNotes: () => listNotesResult([]) } },
+    );
+    await reopened.findByText("Select a note or HTML page.");
+    expect(reopened.navigateCalls).toEqual([]);
   });
 
   it("keeps the sidebar from moving the reader to the saved document", async () => {
@@ -287,23 +351,28 @@ describe("Docs nav panel", () => {
       id: "docs",
       title: "Docs",
       path: "docs",
-      fixedTabs: [
-        {
-          panelId: "docs",
-          id: "navigation",
-          title: "Navigation",
-          icon: "ListView",
-          layout: "flush",
-        },
-      ],
     });
+    expect(app.navPanels[0]).not.toHaveProperty("fixedTabs");
     expect(app.navPanels[0]?.headerContent).toBeUndefined();
     expect(app.messageDirectives).toHaveLength(1);
     expect(app.messageDirectives[0]?.id).toBe("docs");
-    expect(app.threadPanelActions[0]).toMatchObject({
-      id: "document",
-      title: "Document",
-    });
+    expect(app.tabs).toEqual([
+      expect.objectContaining({
+        context: { kind: "nav-panel", panelId: "docs" },
+        availability: "fixed",
+        id: "navigation",
+        title: "Navigation",
+        icon: "ListView",
+        layout: "flush",
+      }),
+      expect.objectContaining({
+        context: { kind: "thread" },
+        availability: "action",
+        id: "document",
+        title: "Document",
+        icon: "FileText",
+      }),
+    ]);
     expect(app.fileOpeners[0]).toMatchObject({
       id: "docs",
       title: "Docs",
@@ -708,6 +777,41 @@ describe("Docs nav panel", () => {
     expect(queryTreeItem(slot.container, "stale.md")).toBeNull();
   });
 
+  it("renders a remounted vault listing from cache while it revalidates", async () => {
+    const listNotes = vi
+      .fn<() => unknown>()
+      .mockReturnValueOnce(listNotesResultForVault("personal", "personal.md", "Personal note"))
+      // The revalidation never answers: whatever shows next came from cache.
+      .mockReturnValue(new Promise(() => {}));
+    const rpc = { listNotes, preparePreview: () => preview };
+    const first = renderSlot(navigationRegistration, { subPath: "personal" }, { rpc });
+    await findTreeItem(first.container, "personal.md");
+    first.unmount();
+
+    const second = renderSlot(navigationRegistration, { subPath: "personal" }, { rpc });
+    await findTreeItem(second.container, "personal.md");
+    expect(listNotes).toHaveBeenCalledTimes(2);
+  });
+
+  it("reads a remounted listing again when its old request may predate an unheard change", async () => {
+    const before = deferred<ReturnType<typeof listNotesResultForVault>>();
+    const listNotes = vi
+      .fn<() => unknown>()
+      .mockReturnValueOnce(before.promise)
+      .mockReturnValue(listNotesResultForVault("personal", "renamed.md", "Renamed note"));
+    const rpc = { listNotes, preparePreview: () => preview };
+    const first = renderSlot(navigationRegistration, { subPath: "personal" }, { rpc });
+    await waitFor(() => expect(listNotes).toHaveBeenCalledTimes(1));
+    first.unmount();
+    // Nobody listens while the note is renamed and the old answer is on its way.
+    await new Promise((resolve) => setTimeout(resolve, 0));
+
+    const second = renderSlot(navigationRegistration, { subPath: "personal" }, { rpc });
+    before.resolve(listNotesResultForVault("personal", "personal.md", "Personal note"));
+    await findTreeItem(second.container, "renamed.md");
+    expect(listNotes).toHaveBeenCalledTimes(2);
+  });
+
   it("ignores an obsolete vault refresh and rename after a deferred save", async () => {
     const pendingSave = deferred<{
       outcome: "written";
@@ -873,8 +977,8 @@ describe("Docs nav panel", () => {
             vaults: [obsidian],
             vault: obsidian,
             hosts: [
-              { id: "host_mac", name: "Personal Mac", status: macStatus },
-              { id: "host_dev", name: "Dev Mac", status: "connected" },
+              { id: "host_mac", name: "Local Mac", status: macStatus },
+              { id: "host_dev", name: "Build Mac", status: "connected" },
             ],
             error,
           }),
@@ -918,11 +1022,11 @@ describe("Docs nav panel", () => {
             vaults: [obsidian],
             vault: obsidian,
             hosts: [
-              { id: "host_server", name: "codex@cardinal", status: "connected" },
-              { id: "host_mac", name: "Personal Mac", status: "connected" },
+              { id: "host_server", name: "linux-builder", status: "connected" },
+              { id: "host_mac", name: "Local Mac", status: "connected" },
             ],
             error:
-              "Choose the machine that holds /Users/me/obsidian-vault for the Obsidian vault (found on Personal Mac), or run bb docs vault-host obsidian <host-id>.",
+              "Choose the machine that holds /Users/me/obsidian-vault for the Obsidian vault (found on Local Mac), or run bb docs vault-host obsidian <host-id>.",
           }),
           setVaultHost: () => ({ ...obsidian, hostId: "host_mac" }),
         },
@@ -933,7 +1037,7 @@ describe("Docs nav panel", () => {
     const use = slot.getByRole("button", { name: "Use machine" });
     expect(use.hasAttribute("disabled")).toBe(true);
     fireEvent.keyDown(slot.getByRole("combobox", { name: "Vault machine" }), { key: "Enter" });
-    fireEvent.click(await slot.findByRole("option", { name: "Personal Mac · connected" }));
+    fireEvent.click(await slot.findByRole("option", { name: "Local Mac · connected" }));
     await waitFor(() => expect(use.hasAttribute("disabled")).toBe(false));
     fireEvent.click(use);
     await waitFor(() =>
@@ -954,8 +1058,8 @@ describe("Docs nav panel", () => {
           listNotes: () => ({
             ...listNotesResult([]),
             hosts: [
-              { id: "host_server", name: "codex@cardinal", status: "connected" },
-              { id: "host_mac", name: "Personal Mac", status: "connected" },
+              { id: "host_server", name: "linux-builder", status: "connected" },
+              { id: "host_mac", name: "Local Mac", status: "connected" },
             ],
           }),
           createVault: () => ({
@@ -970,7 +1074,7 @@ describe("Docs nav panel", () => {
 
     fireEvent.click(await slot.findByRole("button", { name: "Add vault" }));
     expect(slot.queryByText("Server machine")).toBeNull();
-    await slot.findByText("codex@cardinal · bb server · connected");
+    await slot.findByText("linux-builder · bb server · connected");
     fireEvent.change(slot.getByLabelText("Name"), { target: { value: "Work" } });
     fireEvent.change(slot.getByPlaceholderText("Absolute path on that machine"), {
       target: { value: "/srv/work" },
@@ -1446,6 +1550,43 @@ describe("Docs nav panel", () => {
     });
   });
 
+  it("skips its own save's echo and changes to other notes", async () => {
+    const readNote = vi
+      .fn<() => Promise<{ content: string; sha256: string }>>()
+      .mockResolvedValue({ content: "Original paragraph.", sha256: "original-sha" });
+    const slot = renderDocument("echo.md", "Echo", { rpc: { readNote } });
+    await slot.findByText("Original paragraph.");
+    const reads = () => readNote.mock.calls.length;
+    const before = reads();
+
+    await slot.emitRealtime("vault-changed", {
+      vaultId: "personal",
+      path: "echo.md",
+      sha256: "original-sha",
+    });
+    await slot.emitRealtime("vault-changed", { vaultId: "personal", paths: ["other.md"] });
+    expect(reads()).toBe(before);
+
+    await slot.emitRealtime("vault-changed", { vaultId: "personal", paths: ["echo.md"] });
+    await waitFor(() => expect(reads()).toBe(before + 1));
+  });
+
+  it("re-reads a note when a folder holding it changes", async () => {
+    const readNote = vi
+      .fn<() => Promise<{ content: string; sha256: string }>>()
+      .mockResolvedValue({ content: "Inside a folder.", sha256: "folder-sha" });
+    const slot = renderDocument("notes/plan.md", "Plan", { rpc: { readNote } });
+    await slot.findByText("Inside a folder.");
+    const reads = () => readNote.mock.calls.length;
+    const before = reads();
+
+    await slot.emitRealtime("vault-changed", { vaultId: "personal", paths: ["note"] });
+    expect(reads()).toBe(before);
+
+    await slot.emitRealtime("vault-changed", { vaultId: "personal", paths: ["notes"] });
+    await waitFor(() => expect(reads()).toBe(before + 1));
+  });
+
   it("shows cached document content immediately when returning to a thread", async () => {
     const file = { content: "Keep this draft visible.", sha256: "saved-sha" };
     const readNote = vi.fn<() => Promise<typeof file>>().mockResolvedValue(file);
@@ -1574,16 +1715,33 @@ describe("Docs nav panel", () => {
     await slot.findByRole("textbox", { name: "Document content" });
     fireEvent.click(slot.getByRole("button", { name: "Ask for changes" }));
     await waitFor(() =>
-      expect(slot.inspection.composer.mentions).toEqual([
-        {
+      expect(slot.inspection.composer.draft.mentions).toEqual([
+        expect.objectContaining({
           provider: "note",
           id: "personal:ask-inline.md",
           label: "Launch email",
-        },
+        }),
       ]),
     );
-    expect(slot.inspection.composer.text).toBe("Keep this instruction.\n\nUpdate Launch email ");
+    expect(slot.inspection.composer.text).toBe("Keep this instruction.\n\nUpdate @Launch email ");
+    const [mention] = slot.inspection.composer.draft.mentions;
+    expect(slot.inspection.composer.text.slice(mention!.from, mention!.to)).toBe("@Launch email");
     expect(slot.inspection.composer.focusCount).toBeGreaterThan(0);
+  });
+
+  it("copies the document through the host clipboard", async () => {
+    const slot = renderDocument("copy-inline.md", "Launch email", {
+      rpc: {
+        readNote: () => ({ content: "Email body.", sha256: "original-sha" }),
+      },
+    });
+    await slot.findByRole("textbox", { name: "Document content" });
+    fireEvent.click(slot.getByRole("button", { name: "Copy" }));
+    await waitFor(() =>
+      expect(slot.inspection.experimental_clipboardWrites).toEqual([
+        expect.objectContaining({ text: expect.stringContaining("Email body.") }),
+      ]),
+    );
   });
 
   it.each(["reject", "redo"] as const)(
@@ -2048,7 +2206,7 @@ describe("Docs nav panel", () => {
     });
   });
 
-  it("reloads an opened file when it changes on disk", async () => {
+  it("reloads an opened file when its host reports a new hash, without rereading on a timer", async () => {
     let disk = { content: "# Plan\n\nFirst draft", sha256: "sha-1" };
     const source = {
       kind: "host" as const,
@@ -2063,18 +2221,75 @@ describe("Docs nav panel", () => {
       {
         rpc: {
           openFile: () => ({ file: disk, preview, previewPath: "notes/plan.md" }),
-          readOpenedFile: () => disk,
+          watchOpenedFile: () => ({ watchId: "w1", sha256: disk.sha256, renewWithinMs: 60_000 }),
         },
       },
     );
 
     await slot.findByText("First draft");
+    await waitFor(() =>
+      expect(slot.rpcCalls).toContainEqual({
+        method: "watchOpenedFile",
+        input: { source, path: "/Users/shared/notes/plan.md" },
+      }),
+    );
+    const opens = () => slot.rpcCalls.filter((call) => call.method === "openFile").length;
     disk = { content: "# Plan\n\nAgent rewrite", sha256: "sha-2" };
-    await slot.findByText("Agent rewrite", undefined, { timeout: 4_000 });
-    expect(slot.rpcCalls).toContainEqual({
-      method: "readOpenedFile",
-      input: { source, path: "/Users/shared/notes/plan.md" },
+    // The old 1.5 s poll would have reread by now; nothing asks until the host says so.
+    await act(() => new Promise((resolve) => setTimeout(resolve, 1_700)));
+    expect(opens()).toBe(1);
+    // Another watch's change and an echo of the loaded hash change nothing.
+    await slot.emitRealtime("opened-file-changed", { watchId: "w2", sha256: "sha-2" });
+    await slot.emitRealtime("opened-file-changed", { watchId: "w1", sha256: "sha-1" });
+    expect(opens()).toBe(1);
+
+    await slot.emitRealtime("opened-file-changed", { watchId: "w1", sha256: "sha-2" });
+    await slot.findByText("Agent rewrite");
+    expect(opens()).toBe(2);
+    expect(slot.rpcCalls.filter((call) => call.method === "watchOpenedFile")).toHaveLength(1);
+  });
+
+  it("skips an opened file's own save echo even when it arrives before the save answers", async () => {
+    const source = {
+      kind: "host" as const,
+      threadId: "thr_1",
+      environmentId: null,
+      projectId: "project_1",
+      experimental_hostId: "host_remote",
+    };
+    const saved = deferred<{ outcome: "written"; sha256: string }>();
+    const slot = renderSlot(
+      app.fileOpeners[0]!,
+      { path: "/Users/shared/notes/plan.md", source, Original: () => null },
+      {
+        rpc: {
+          openFile: () => ({
+            file: { content: "# Plan\n\nFirst draft", sha256: "sha-1" },
+            preview,
+            previewPath: "notes/plan.md",
+          }),
+          watchOpenedFile: () => ({ watchId: "w1", sha256: "sha-1", renewWithinMs: 60_000 }),
+          saveOpenedFile: () => saved.promise,
+        },
+      },
+    );
+    const body = await slot.findByText("First draft");
+    await waitFor(() =>
+      expect(slot.rpcCalls.some((call) => call.method === "watchOpenedFile")).toBe(true),
+    );
+    body.textContent = "Edited draft";
+    fireEvent.input(body);
+    await waitFor(
+      () => expect(slot.rpcCalls.some((call) => call.method === "saveOpenedFile")).toBe(true),
+      { timeout: 2_000 },
+    );
+    // The host reports the write before the save's answer lands.
+    await slot.emitRealtime("opened-file-changed", { watchId: "w1", sha256: "sha-2" });
+    await act(async () => {
+      saved.resolve({ outcome: "written", sha256: "sha-2" });
+      await new Promise((resolve) => setTimeout(resolve, 50));
     });
+    expect(slot.rpcCalls.filter((call) => call.method === "openFile")).toHaveLength(1);
   });
 
   it("keeps Docs sibling order where Pierre's default sort disagrees", async () => {

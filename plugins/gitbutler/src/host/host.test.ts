@@ -97,6 +97,7 @@ beforeAll(async () => {
     await runGit(repository, ["commit", "--quiet", "-am", subject], signal);
   }
   await runGit(repository, ["switch", "--quiet", "main"], signal);
+  await runGit(repository, ["switch", "--quiet", "-c", "gitbutler/workspace"], signal);
 });
 
 afterEach(async () => {
@@ -117,6 +118,22 @@ test("workspace names the repository it resolved, and leaves the environment to 
   expect(workspace.repositoryKey).toBe(".");
   expect("environmentId" in workspace).toBe(false);
   expect(workspace.upstream?.latest?.subject).toBe("chore: upstream tip");
+});
+
+test("checkout identity resolves without GitButler status or remote comparison", async () => {
+  restore = await fakeBut("printf 'Error: status unavailable\\n' >&2; exit 1");
+  const located = await host.experimental_call("checkoutIdentity", { environmentPath: repository });
+  expect(located).toEqual({
+    key: ".",
+    identity: {
+      path: await realpath(repository),
+      branch: "gitbutler/workspace",
+      head: (await runGit(repository, ["rev-parse", "HEAD"], signal)).trim(),
+      origin: null,
+      commonDir: await realpath(join(repository, ".git")),
+      kind: "gitbutler",
+    },
+  });
 });
 
 test("workspace names no repository when there is none", async () => {
@@ -233,7 +250,7 @@ async function checkout(path: string, head: string, origin: string) {
   await runGit(path, ["remote", "add", "origin", origin], signal);
 }
 
-test("checkouts keeps the GitButler workspaces of one origin, each once", async () => {
+test("checkouts keeps GitButler workspaces and named clones of one origin, each once", async () => {
   await answering({});
   const machine = join(scratch, "machine");
   await checkout(join(machine, "app"), "gitbutler/workspace", "git@github.com:o/app.git");
@@ -243,7 +260,7 @@ test("checkouts keeps the GitButler workspaces of one origin, each once", async 
     "gitbutler/workspace",
     "https://github.com/O/app",
   );
-  // A plain clone and a worktree-style checkout sit on a branch of their own.
+  // An unborn plain clone still has a named branch, without an invented commit.
   await checkout(join(machine, "clone"), "main", "git@github.com:o/app.git");
   await checkout(join(machine, "other"), "gitbutler/workspace", "git@github.com:o/other.git");
   await symlink(join(machine, "app"), join(machine, "alias"));
@@ -255,10 +272,12 @@ test("checkouts keeps the GitButler workspaces of one origin, each once", async 
 
   const real = await realpath(machine);
   expect(
-    answer.checkouts.map(({ path, state, stacks }) => ({
+    answer.checkouts.map(({ path, state, stacks, gitBranch }) => ({
       path,
       state,
-      branches: stacks.flatMap((stack) => stack.branches.map((branch) => branch.name)),
+      branches: gitBranch
+        ? [gitBranch.name]
+        : stacks.flatMap((stack) => stack.branches.map((branch) => branch.name)),
     })),
   ).toEqual([
     {
@@ -267,13 +286,81 @@ test("checkouts keeps the GitButler workspaces of one origin, each once", async 
       branches: ["scott/top", "scott/bottom", "scott/experimental"],
     },
     {
+      path: join(real, "clone"),
+      state: "ready",
+      branches: ["main"],
+    },
+    {
       path: join(real, "env", "repos", "app"),
       state: "ready",
       branches: ["scott/top", "scott/bottom", "scott/experimental"],
     },
   ]);
+  expect(answer.checkouts.find(({ path }) => path === join(real, "clone"))).toEqual({
+    path: join(real, "clone"),
+    state: "ready",
+    reason: null,
+    stacks: [],
+    gitBranch: { name: "main", head: null },
+  });
   // The clone, the other repository, and the missing path never reach `but`.
   expect(await butCalls()).toEqual(["status -u --json", "status -u --json"]);
+});
+
+test("an unregistered linked checkout shows its actual branch and commit without running but there", async () => {
+  await answering({});
+  const main = join(scratch, "linked-machine", "main");
+  await checkout(main, "gitbutler/workspace", "git@github.com:Acme/App.git");
+  await runGit(main, ["config", "user.email", "test@example.com"], signal);
+  await runGit(main, ["config", "user.name", "Test Person"], signal);
+  await runGit(main, ["config", "commit.gpgsign", "false"], signal);
+  await runGit(main, ["commit", "--quiet", "--allow-empty", "-m", "chore: base"], signal);
+  const isolated = join(scratch, "isolated-checkouts", "performance");
+  await runGit(main, ["worktree", "add", "--quiet", "-b", "scott/performance", isolated], signal);
+  await runGit(
+    isolated,
+    ["commit", "--quiet", "--allow-empty", "-m", "perf: measure connection\n\nPreserve this body."],
+    signal,
+  );
+  const head = (await runGit(isolated, ["rev-parse", "HEAD"], signal)).trim();
+  const answer = await host.experimental_call("checkouts", {
+    paths: [main],
+    origin: "github.com/acme/app",
+  });
+  expect(answer.checkouts.find(({ path }) => path === isolated)).toEqual({
+    path: isolated,
+    state: "ready",
+    reason: null,
+    stacks: [],
+    gitBranch: {
+      name: "scott/performance",
+      head: {
+        commitId: head,
+        message: "perf: measure connection\n\nPreserve this body.",
+        authorName: "Test Person",
+        createdAt: (await runGit(isolated, ["show", "-s", "--format=%aI", "HEAD"], signal)).trim(),
+      },
+    },
+  });
+  expect(answer.checkouts.find(({ path }) => path === main)?.stacks).toHaveLength(2);
+  expect(await butCalls()).toEqual(["status -u --json"]);
+
+  // A broken GitButler workspace leaves the healthy Git-only checkout visible.
+  await restore?.();
+  restore = await fakeBut(`echo "Error: Broken workspace" >&2; exit 1`);
+  const partial = await host.experimental_call("checkouts", {
+    paths: [main],
+    origin: "github.com/acme/app",
+  });
+  expect(partial.checkouts.find(({ path }) => path === main)).toEqual({
+    path: main,
+    state: "error",
+    reason: "Error: Broken workspace",
+    stacks: [],
+  });
+  expect(partial.checkouts.find(({ path }) => path === isolated)?.gitBranch?.head?.message).toBe(
+    "perf: measure connection\n\nPreserve this body.",
+  );
 });
 
 /**
@@ -358,6 +445,7 @@ test("unpublishedBranches names each workspace branch with no review yet, and wh
   restore = await fakeBut(
     [
       `printf '%s\n' "$*" >> '${log}'`,
+      `if [ -f '${machine}/fail-b' ] && [ "$(basename "$PWD")" = b ]; then echo 'unreadable workspace' >&2; exit 1; fi`,
       `case "$1 $2" in`,
       `  "status --json") cat '${payload}' ;;`,
       `  *) echo "unexpected" >&2; exit 1 ;;`,
@@ -399,6 +487,62 @@ test("unpublishedBranches names each workspace branch with no review yet, and wh
     },
   ]);
   expect(await butCalls()).toEqual(["status --json"]);
+  await stackedWorkspace(join(machine, "other"));
+  const scoped = await host.experimental_call("unpublishedBranches", {
+    paths: [join(machine, "app"), join(machine, "other")],
+    path: join(machine, "app"),
+  });
+  expect(scoped).toEqual(answer);
+  expect(await butCalls()).toEqual(["status --json", "status --json"]);
+  await expect(
+    host.experimental_call("unpublishedBranches", {
+      paths: [join(machine, "clone")],
+      path: join(machine, "app"),
+    }),
+  ).rejects.toThrow("not a GitButler workspace bb knows");
+
+  // An environment can hold several repositories. Scope to all of its repos,
+  // preserving canonical paths even when the environment is reached by a symlink.
+  const environment = join(machine, "environment");
+  await mkdir(join(environment, "repos"), { recursive: true });
+  const a = join(environment, "repos", "a");
+  const b = join(environment, "repos", "b");
+  await runGit(machine, ["clone", "--quiet", join(machine, "app"), a], signal);
+  await runGit(machine, ["clone", "--quiet", join(machine, "app"), b], signal);
+  const alias = join(machine, "environment-link");
+  await symlink(environment, alias);
+  const multiple = await host.experimental_call("unpublishedBranches", {
+    paths: [alias, join(machine, "other")],
+    path: alias,
+  });
+  expect(multiple.branches.map((branch) => branch.path)).toEqual([
+    await realpath(a),
+    await realpath(a),
+    await realpath(b),
+    await realpath(b),
+  ]);
+  expect(await butCalls()).toHaveLength(4);
+  await expect(
+    host.experimental_call("unpublishedBranches", {
+      paths: [a],
+      path: alias,
+    }),
+  ).rejects.toThrow("not a GitButler workspace bb knows");
+  await writeFile(join(machine, "fail-b"), "");
+  await expect(
+    host.experimental_call("unpublishedBranches", {
+      paths: [alias],
+      path: alias,
+    }),
+  ).rejects.toThrow(`Could not read branches in ${await realpath(b)}:`);
+  expect(
+    (
+      await host.experimental_call("unpublishedBranches", {
+        paths: [alias],
+        path: a,
+      })
+    ).branches,
+  ).toHaveLength(2);
 });
 
 test("a range patch is everything the head changes since the base, from git", async () => {
@@ -428,10 +572,12 @@ test("a range is read only in a GitButler workspace among the checkouts bb knows
     }),
   ).rejects.toThrow("That is not a GitButler workspace bb knows on this machine.");
   // A plain clone bb knows is still not a workspace.
+  const plain = join(scratch, "range-known", "plain");
+  await checkout(plain, "main", "git@github.com:Acme/App.git");
   await expect(
     host.experimental_call("patches", {
-      environmentPath: repository,
-      source: { ...range, within: [repository] },
+      environmentPath: plain,
+      source: { ...range, within: [plain] },
     }),
   ).rejects.toThrow("That is not a GitButler workspace bb knows on this machine.");
 });
@@ -475,14 +621,18 @@ test("two actions on one repository run one after the other, checks included", a
     ),
   );
 
-  expect(answers).toEqual([{ status: "done" }, { status: "done" }]);
-  expect(await butCalls()).toEqual([...updateCalls("repo"), ...updateCalls("repo")]);
+  expect(answers.map(({ result }) => result)).toEqual([{ status: "done" }, { status: "done" }]);
+  // Each hands back the board it left, read after the queue.
+  expect((await butCalls()).filter((call) => !call.includes("status -u"))).toEqual([
+    ...updateCalls("repo"),
+    ...updateCalls("repo"),
+  ]);
 });
 
 test("actions on different repositories run at the same time", async () => {
   await slowActions();
   const other = join(scratch, "other");
-  await runGit(scratch, ["init", "--quiet", other], signal);
+  await runGit(scratch, ["init", "--quiet", "--initial-branch=gitbutler/workspace", other], signal);
   await Promise.all(
     [repository, other].map((environmentPath) =>
       host.experimental_call("butAction", { environmentPath, action: updateWorkspace }),
@@ -512,10 +662,13 @@ test("a failed action frees the repository for the next one", async () => {
   });
 
   await expect(failing).rejects.toThrow("Error: The status read failed");
-  expect(await next).toEqual({ status: "done" });
+  expect((await next).result).toEqual({ status: "done" });
   expect(await butCalls()).toEqual([
     "start repo status -u --json",
     "end repo status -u --json",
     ...updateCalls("repo"),
+    // The board the pull left.
+    "start repo status -u --json",
+    "end repo status -u --json",
   ]);
 });

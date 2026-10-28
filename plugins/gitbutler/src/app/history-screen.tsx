@@ -1,11 +1,12 @@
 import type { OplogEntry } from "../shared/schema.ts";
 import { AskAgentButton } from "./ask-agent.tsx";
+import { useBoardWorkspace } from "./board-context.tsx";
 import type { WorkspaceTarget } from "./branch-actions.tsx";
 import { CopyButton } from "./copy-button.tsx";
 import { shortId } from "./format.ts";
 import { FileRowsSkeleton, Notice, errorText } from "./notice.tsx";
 import { REFRESH_INTERVAL_MS } from "./query-client.ts";
-import { rpc } from "./rpc.ts";
+import { useRpcQuery } from "./rpc.ts";
 import { When } from "./when.tsx";
 
 /**
@@ -24,11 +25,12 @@ function restoreRequest(entry: OplogEntry, title: string): string {
 }
 
 function OperationRow({ entry }: { entry: OplogEntry }) {
+  const native = useBoardWorkspace()?.checkoutIdentity?.kind === "git";
   const title = operationTitle(entry.title);
   const short = shortId(entry.id);
   return (
-    <li className="flex min-w-0 items-center gap-2 px-2.5 py-1.5">
-      <span className="flex min-w-0 flex-1 flex-col">
+    <li className="flex min-w-0 items-start gap-2 px-3 py-2.5">
+      <span className="flex min-w-0 flex-1 flex-col gap-1">
         <span className="truncate font-medium" title={title}>
           {title}
         </span>
@@ -37,26 +39,29 @@ function OperationRow({ entry }: { entry: OplogEntry }) {
             {entry.body}
           </span>
         ) : null}
+        <span className="flex min-w-0 flex-wrap items-center gap-x-2 gap-y-0.5 text-[11px] text-muted-foreground">
+          <code className="font-mono tabular-nums" translate="no">
+            {short}
+          </code>
+          <When value={entry.createdAt} className="tabular-nums" />
+        </span>
       </span>
-      <When
-        value={entry.createdAt}
-        className="shrink-0 text-[11px] tabular-nums text-muted-foreground"
-      />
-      <code className="shrink-0 font-mono text-[11px] text-muted-foreground" translate="no">
-        {short}
-      </code>
-      <CopyButton value={entry.id} label={`Copy snapshot id ${short}`} />
-      <AskAgentButton
-        text={restoreRequest(entry, title)}
-        label={`Ask agent to restore snapshot ${short}`}
-      />
+      <span className="flex shrink-0 items-center gap-1">
+        <CopyButton value={entry.id} label={`Copy snapshot id ${short}`} />
+        {!native ? (
+          <AskAgentButton
+            text={restoreRequest(entry, title)}
+            label={`Ask agent to restore snapshot ${short}`}
+          />
+        ) : null}
+      </span>
     </li>
   );
 }
 
 function Operations({ target }: { target: WorkspaceTarget }) {
   // Read again while open, as the board is: the agent can write while the reader looks.
-  const oplog = rpc.oplog.useQuery(target, {
+  const oplog = useRpcQuery("oplog", target, {
     staleTime: REFRESH_INTERVAL_MS,
     refetchInterval: REFRESH_INTERVAL_MS,
   });
@@ -94,7 +99,7 @@ function Operations({ target }: { target: WorkspaceTarget }) {
     );
   }
   return (
-    <ol className="mt-2.5 list-none divide-y divide-border overflow-hidden rounded-lg border border-border bg-card">
+    <ol className="mt-3 list-none divide-y divide-border overflow-hidden rounded-lg border border-border bg-card">
       {data.entries.map((entry) => (
         <OperationRow key={entry.id} entry={entry} />
       ))}

@@ -8,12 +8,12 @@ test("maps publishing to the fixed sync command on the requested machine", async
   const result: TaskResult = { exitCode: 0, output: "done" };
   const ctx = createFakeContext({ run: async () => result });
 
-  assert.deepEqual(await publish.execute(ctx, { hostId: "host_mac" }), result);
+  assert.deepEqual(await publish(ctx, { hostId: "host_mac" }), result);
   assert.deepEqual(
     ctx.git.run.mock.calls.map(([target, command]) => [target.hostId, command]),
     [["host_mac", "mise run sync"]],
   );
   assert.deepEqual(ctx.harness.logEntries, [
-    { level: "info", message: "running publish on Personal Mac: mise run sync" },
+    { level: "info", message: "running publish on Local Mac: mise run sync" },
   ]);
 });

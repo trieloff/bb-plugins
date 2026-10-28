@@ -12,9 +12,9 @@ test("the plugin imports only the public SDK and its declared dependencies", () 
       /^bun:test$/,
       /^zod$/,
       /^react$/,
-      // Browser, server, and host telemetry use public bb-kit entrypoints.
+      // Browser, server, and host telemetry use public @bb-plugins/sentry entrypoints.
       // The host paths stay lazy without a DSN.
-      /^@bb-kit\/sentry\/(?:app|node|performance|telemetry)$/,
+      /^@bb-plugins\/sentry\/(?:app|node|performance|telemetry)$/,
       // The scanner extends its allowlist for `*.test.*` files only; the
       // manual parity recorder (test/helpers/record-parity.ts) legitimately
       // imports the same public testing kit the parity test uses.
@@ -35,10 +35,15 @@ test("the plugin imports only the public SDK and its declared dependencies", () 
     ],
   });
   assert.ok(report.files.length > 0, "the scan found no source files");
+  // Storybook stories are repository tooling, never bundled into the plugin:
+  // they import Storybook and the shared ../../../.storybook harness.
+  const violations = report.violations.filter(
+    (violation) => !violation.file.startsWith("storybook/"),
+  );
   assert.deepEqual(
-    report.violations,
+    violations,
     [],
-    report.violations
+    violations
       .map((violation) => `${violation.file}: ${violation.specifier} (${violation.reason})`)
       .join("\n"),
   );

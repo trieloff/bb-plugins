@@ -1,7 +1,7 @@
 // Ported from bb's concurrency-limit plugin (app.test.tsx at
-// desktop-v0.46.1), on bun:test with bb-kit's DOM.
+// desktop-v0.46.1), on bun:test with a jsdom DOM.
 import { afterEach, describe, expect, it } from "bun:test";
-import { installDom } from "@bb-kit/core/testing";
+import { installDom } from "@bb-plugins/testing";
 
 // The DOM must exist before the SDK's render harness is evaluated.
 installDom();

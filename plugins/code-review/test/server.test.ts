@@ -45,6 +45,7 @@ const REF = { owner: "cli", repo: "cli", number: 9000 };
 async function load() {
   const { bb, harness } = createFakePluginHost({
     pluginId: "code-review",
+    agentSkillIds: ["review", "babysit-pr"],
     sdk: {
       threads: {
         get: async ({ threadId }) => ({
@@ -68,26 +69,36 @@ test("registers every RPC and answers them over the host boundary", async () => 
     "addDraftComment",
     "agentActivity",
     "branchActivity",
+    "branchReviewed",
     "changedFiles",
     "checks",
     "deleteDraft",
     "discardReview",
     "editDraft",
+    "fileBlobs",
     "fixChecksPrompt",
     "inbox",
+    "localBranch",
     "localBranches",
     "localChanges",
+    "prAction",
+    "prActionState",
+    "prWatches",
     "pullRequest",
     "replyDraft",
     "reviewInstructions",
+    "setBranchViewed",
     "setPinned",
     "setReviewInstructions",
     "setViewed",
+    "sharedComparison",
     "startFix",
     "startLocalReview",
     "startReview",
     "status",
+    "stopPrWatch",
     "submitReview",
+    "unityPreview",
   ]);
   expect(await harness.behavior.callRpc("status")).toEqual({
     ok: true,
@@ -118,10 +129,11 @@ test("only a review thread gets the findings tool, and its report reaches the pa
 
   expect(await tools({ kind: "review", pr: "cli/cli#9000" })).toEqual([
     "code_review_report_findings",
+    "code_review_share_changes",
   ]);
-  expect(await tools({})).toEqual([]);
+  expect(await tools({})).toEqual(["code_review_share_changes", "code_review_watch_pr"]);
   expect(harness.inspection.registrations.agentTools[0]?.description).toStartWith(
-    "Report the findings of a Code Review review, of a pull request or an unpublished branch",
+    "Report findings from a pull request or an unpublished branch",
   );
 
   await createStore(bb.storage.kv).addLink("cli/cli#9000", {

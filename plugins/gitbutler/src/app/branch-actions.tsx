@@ -1,17 +1,20 @@
-import { useEffect, useId, useRef, useState } from "react";
+import { useEffect, useId, useLayoutEffect, useRef, useState } from "react";
 import type { ReactNode } from "react";
-import type { Query, QueryKey } from "@tanstack/react-query";
+import type { Query } from "@tanstack/react-query";
 import { experimental_Icon as Icon, useBbNavigate } from "@get-bb/plugin-sdk/app";
-import { pluginQueryClient } from "@bb-kit/core/rpc/query";
+import { queryClient } from "./query.ts";
 import { branchNameSchema } from "../shared/schema.ts";
 import type {
   ActionRisk,
   Branch,
   ButAction,
+  ButActionResponse,
   ButActionResult,
+  CheckoutSelection,
   PatchSource,
   PushMode,
   ReviewRequest,
+  Workspace,
 } from "../shared/schema.ts";
 import {
   butWriteKey,
@@ -22,6 +25,7 @@ import {
   useFocusAfterWrite,
   useWriteBusy,
   sameScope,
+  sameObservation,
   writeScope,
 } from "./board-context.tsx";
 import type { WorkspaceIdentity, WriteFailure, WriteScope } from "./board-context.tsx";
@@ -29,17 +33,22 @@ import { Button } from "./components/ui/button.tsx";
 import { upstreamLoss } from "../shared/upstream-loss.ts";
 import { squashMessage } from "./format.ts";
 import { cn } from "./lib/utils.ts";
-import { rpc } from "./rpc.ts";
+import { useRpcQuery, useRpcMutation } from "./rpc.ts";
+import type { Method } from "./rpc.ts";
 
 /**
  * The branch card's write side: rename on the name, and Pull, Push, Create PR,
  * Land, and Delete in a footer, as GitButler desktop puts them. Each runs `but`
- * on the host; afterwards the whole cache is dropped, because any of them can
+ * on the host, which answers with the whole board, because any of them can
  * change every branch, the base, and the history below it. Create PR hands
  * the branch to a subthread instead.
  */
 
-export type WorkspaceTarget = { threadId: string; repositoryKey: string | undefined };
+export type WorkspaceTarget = {
+  threadId: string;
+  repositoryKey: string | undefined;
+  checkout?: CheckoutSelection | undefined;
+};
 
 /**
  * Where a write goes. `workspace` is the board's, which a caller inside the
@@ -47,7 +56,7 @@ export type WorkspaceTarget = { threadId: string; repositoryKey: string | undefi
  */
 export type WriteTarget = WorkspaceTarget & { workspace?: WorkspaceIdentity | null };
 
-const ACTION = "h-6 gap-1 px-2 text-xs font-normal";
+const ACTION = "h-7 gap-1.5 px-2.5 text-xs font-normal";
 const FIELD =
   "w-full min-w-0 rounded-md border border-border bg-background px-2 py-1 text-xs text-foreground placeholder:text-muted-foreground focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring";
 
@@ -85,38 +94,149 @@ function useFooterFocus(...busy: boolean[]) {
 }
 
 /** Whether a cached read is `method`'s answer for this thread. */
-function readOf(method: { queryKey: () => QueryKey }, threadId: string) {
-  const [name] = method.queryKey();
+function readOf(method: Method, target: Pick<WorkspaceTarget, "threadId" | "checkout">) {
   return (query: Query) =>
-    query.queryKey[0] === name &&
-    (query.queryKey[1] as { threadId?: unknown } | undefined)?.threadId === threadId;
+    query.queryKey[0] === method &&
+    (query.queryKey[1] as WorkspaceTarget | undefined)?.threadId === target.threadId &&
+    (query.queryKey[1] as WorkspaceTarget | undefined)?.checkout?.hostId ===
+      target.checkout?.hostId &&
+    (query.queryKey[1] as WorkspaceTarget | undefined)?.checkout?.path === target.checkout?.path;
 }
 
+/** What a change may have moved, beyond the worktree's diff, parked branches, and operation log. */
+export type Moved = {
+  /** The board. Not after a write, which hands back the board it left. */
+  board: boolean;
+  /** The forge's reviews, which only a push, a land, a PR, or an agent's turn moves. */
+  reviews: boolean;
+  /** The subthread records, which change as a subthread starts and ends. */
+  subthreads: boolean;
+};
+
+const EVERYTHING: Moved = { board: true, reviews: true, subthreads: true };
+
+/** A repository changed on disk: the forge and the subthread records did not. */
+export const ON_DISK: Moved = { board: true, reviews: false, subthreads: false };
+
 /**
- * Fetch again what a write or an agent's turn can change: the board, the
- * worktree's diff, the subthreads working on it, its reviews, its parked
- * branches, and the operation log. Diffs and history are keyed by commit id,
- * which a write cannot change, so open commits are not fetched again. The
- * promise is the board's, so a request's spinner ends when the board shows
- * its result and not a moment before.
+ * Fetch again what a change moved: by default everything, as after an
+ * agent's turn or a lost connection. Diffs and history are keyed by commit
+ * id, which a write cannot change, so open commits are not fetched again.
+ * The promise is the board's, so a request's spinner ends when the board
+ * shows its result and not a moment before.
  */
-export function refreshWorkspace(threadId: string): Promise<void> {
-  const uncommitted = readOf(rpc.patches, threadId);
-  void pluginQueryClient.invalidateQueries({
+export function refreshWorkspace(
+  aim: string | Pick<WorkspaceTarget, "threadId" | "checkout">,
+  moved: Moved = EVERYTHING,
+): Promise<void> {
+  const target = typeof aim === "string" ? { threadId: aim } : aim;
+  if (target.checkout) {
+    void queryClient.invalidateQueries({
+      predicate: readOf("otherMachines", { threadId: target.threadId }),
+    });
+  }
+  const uncommitted = readOf("patches", target);
+  void queryClient.invalidateQueries({
     predicate: (query) =>
       uncommitted(query) &&
       (query.queryKey[1] as { source?: PatchSource }).source?.kind === "uncommitted",
   });
-  for (const method of [
-    rpc.reviewRequests,
-    rpc.conflictResolution,
-    rpc.reviews,
-    rpc.parkedBranches,
-    rpc.oplog,
-  ]) {
-    void pluginQueryClient.invalidateQueries({ predicate: readOf(method, threadId) });
+  const methods: Method[] = [
+    "parkedBranches",
+    "oplog",
+    ...(moved.reviews ? ["reviews" as const] : []),
+    ...(moved.subthreads ? ["reviewRequests" as const, "conflictResolution" as const] : []),
+  ];
+  for (const method of methods) {
+    void queryClient.invalidateQueries({ predicate: readOf(method, target) });
   }
-  return pluginQueryClient.invalidateQueries({ predicate: readOf(rpc.workspace, threadId) });
+  if (!moved.board) return Promise.resolve();
+  return queryClient.invalidateQueries({ predicate: readOf("workspace", target) });
+}
+
+/** Whether two boards are of one checkout, as its path, Git directory, and origin say. */
+function sameCheckout(shown: Workspace, board: Workspace): boolean {
+  const [a, b] = [shown.checkoutIdentity, board.checkoutIdentity];
+  return a?.path === b?.path && a?.commonDir === b?.commonDir && a?.origin === b?.origin;
+}
+
+/** Writes in flight, by their request, that a change seen meanwhile may have overtaken. */
+const overtaken = new WeakSet<object>();
+
+/**
+ * Notes that `target`'s board changed while a `but` write of this panel
+ * runs: the board that write hands back may predate the change, so it reads
+ * the board again once it lands. Whether such a write was running.
+ */
+export function changedDuringWrite(target: Pick<WorkspaceTarget, "threadId" | "checkout">) {
+  const writes = queryClient.getMutationCache().findAll({
+    mutationKey: ["but-write"],
+    status: "pending",
+    predicate: (write) => {
+      const sent = write.state.variables as WriteScope | undefined;
+      return (
+        sent?.threadId === target.threadId &&
+        sent.checkout?.hostId === target.checkout?.hostId &&
+        sent.checkout?.path === target.checkout?.path
+      );
+    },
+  });
+  for (const write of writes) overtaken.add(write.state.variables as object);
+  return writes.length > 0;
+}
+
+/**
+ * Draws the board a write handed back on every read of that board, and
+ * drops reads still in flight. A board nobody has drawn yet, or one of a
+ * checkout that has changed since, is read instead. Whether a read landed
+ * while the write ran, which may be newer than the write's board.
+ */
+async function showBoard(sent: WriteScope, board: Workspace, sentAt: number): Promise<boolean> {
+  const reads = queryClient
+    .getQueryCache()
+    .findAll({ predicate: readOf("workspace", sent) })
+    .filter((query) => {
+      const shown = query.state.data as Workspace | undefined;
+      return (
+        shown?.repositoryKey === board.repositoryKey && shown.environmentId === board.environmentId
+      );
+    });
+  if (reads.length === 0) {
+    await queryClient.invalidateQueries({ predicate: readOf("workspace", sent) });
+    return false;
+  }
+  let landed = false;
+  for (const read of reads) {
+    if (!sameCheckout(read.state.data as Workspace, board)) {
+      await queryClient.invalidateQueries({ queryKey: read.queryKey, exact: true });
+      continue;
+    }
+    landed ||= read.state.dataUpdatedAt > sentAt;
+    await queryClient.cancelQueries({ queryKey: read.queryKey, exact: true });
+    queryClient.setQueryData(read.queryKey, board);
+  }
+  return landed;
+}
+
+/**
+ * Reads again what a write moved, beyond the board it handed back. The
+ * write's board shows at once. When something else may have moved the
+ * board meanwhile, it is read again behind it.
+ */
+async function showWrite(sent: WriteScope & { action: ButAction }, response?: ButActionResponse) {
+  const changed = overtaken.has(sent);
+  overtaken.delete(sent);
+  // A failure may have changed anything.
+  if (!response) return refreshWorkspace(sent);
+  // A question changed nothing, though something else may have.
+  if (!response.workspace) return changed ? refreshWorkspace(sent, ON_DISK) : undefined;
+  const sentAt =
+    queryClient.getMutationCache().find({
+      predicate: (write) => write.state.variables === sent,
+    })?.state.submittedAt ?? 0;
+  const landed = await showBoard(sent, response.workspace, sentAt);
+  const reviews = sent.action.kind === "push" || sent.action.kind === "land";
+  await refreshWorkspace(sent, { board: changed || landed, reviews, subthreads: false });
 }
 
 /** What the status line says once a card's write is through. The header's Pull says its own. */
@@ -172,13 +292,20 @@ export function useButAction(
   const [cleared, setCleared] = useState<number | null>(null);
   const announce = useAnnounce();
   const focusAfterWrite = useFocusAfterWrite();
-  const mutation = rpc.butAction.useMutation({
+  const aim = writeScope(target, workspace);
+  const currentAim = useRef(aim);
+  useLayoutEffect(() => {
+    currentAim.current = aim;
+  }, [aim]);
+  const mutation = useRpcMutation("butAction", {
     mutationKey: butWriteKey(scope),
     // Reported here, once the board shows the result, and not in `run`'s
     // callback: Delete and Land take the card, and that callback, away first.
-    onSettled: async (result, error, sent) => {
-      await refreshWorkspace(target.threadId);
+    onSettled: async (response, error, sent) => {
+      await showWrite(sent, response);
+      const result = response?.result;
       onSettled?.(result, error, sent);
+      if (!sameScope(sent, currentAim.current)) return;
       if (!result) return;
       const { action } = sent;
       if (result.status === "done" && (action.kind === "delete" || action.kind === "land")) {
@@ -193,7 +320,6 @@ export function useButAction(
   });
   // A request about another repository is not this one's to show, even
   // while it is still running after the reader switched.
-  const aim = writeScope(target, workspace);
   const sent = mutation.variables;
   const mine = sent !== undefined && sameScope(sent, aim);
   const pending = mine && mutation.isPending;
@@ -201,7 +327,7 @@ export function useButAction(
     run: (action: ButAction, onResult?: (result: ButActionResult) => void, onError?: () => void) =>
       mutation.mutate(
         { ...aim, action },
-        { onSuccess: (result) => onResult?.(result), onError: () => onError?.() },
+        { onSuccess: ({ result }) => onResult?.(result), onError: () => onError?.() },
       ),
     pending,
     /** Which kind of request is in flight, so only its own button spins. */
@@ -353,7 +479,7 @@ function NameButton({
       <button
         type="button"
         data-branch-name={name}
-        className="group -mx-1 flex min-w-0 cursor-pointer items-center gap-1 rounded-sm px-1 text-start enabled:hover:bg-state-hover disabled:cursor-default"
+        className="group -mx-1 flex min-w-0 cursor-pointer items-center gap-1.5 rounded-md px-1 py-0.5 text-start transition-colors duration-150 enabled:hover:bg-state-hover disabled:cursor-default motion-reduce:transition-none"
         title={blocked ?? `${name} (click to rename)`}
         aria-label={`Rename branch ${name}`}
         disabled={blocked !== null}
@@ -383,18 +509,29 @@ const REVIEW_POLL_MS = 5_000;
  */
 function useReviewRequest(target: WorkspaceTarget, branch: string) {
   const board = useBoardWorkspace();
-  const requests = rpc.reviewRequests.useQuery(target, {
+  const requests = useRpcQuery("reviewRequests", target, {
     // Poll only while a subthread works, so the card sees it finish.
     refetchInterval: (query) =>
       query.state.data?.requests.some((request) => request.running) ? REVIEW_POLL_MS : false,
   });
-  const mutation = rpc.requestReview.useMutation({
-    onSettled: () => refreshWorkspace(target.threadId),
+  // Starting a subthread moves only its record. The PR it opens shows once it stops.
+  const mutation = useRpcMutation("requestReview", {
+    onSettled: (_result, _error, sent) =>
+      refreshWorkspace(sent, { board: false, reviews: false, subthreads: true }),
   });
+  const current = requests.data?.requests.find((request) => request.branch === branch) ?? null;
+  const running = current?.running ?? false;
+  const wasRunning = useRef(running);
+  useEffect(() => {
+    if (wasRunning.current && !running) {
+      void queryClient.invalidateQueries({ predicate: readOf("reviews", target) });
+    }
+    wasRunning.current = running;
+  }, [running, target]);
   return {
     request: () => mutation.mutate({ ...writeScope(target, board), branch }),
     pending: mutation.isPending,
-    current: requests.data?.requests.find((request) => request.branch === branch) ?? null,
+    current,
     error: mutation.error,
     reset: mutation.reset,
   };
@@ -486,8 +623,15 @@ function questionKey(mode: Mode): string {
 }
 
 function Pending({ pending, icon }: { pending: boolean; icon?: string }) {
-  if (pending) return <Icon name="Spinner" className="size-3 animate-spin" aria-hidden />;
-  return icon ? <Icon name={icon} className="size-3" aria-hidden /> : null;
+  if (pending)
+    return (
+      <Icon
+        name="Spinner"
+        className="size-3.5 animate-spin motion-reduce:animate-none"
+        aria-hidden
+      />
+    );
+  return icon ? <Icon name={icon} className="size-3.5" aria-hidden /> : null;
 }
 
 function ActionButton({
@@ -576,14 +720,14 @@ export function Confirm({
     // oxlint-disable-next-line jsx-a11y/no-static-element-interactions
     <div
       className={cn(
-        "flex flex-wrap items-center gap-1.5",
-        look && cn("rounded-md border px-2 py-1.5", look.box),
+        "flex flex-wrap items-center gap-2",
+        look && cn("rounded-md border px-2.5 py-2", look.box),
       )}
       onKeyDown={(event) => {
         if (event.key === "Escape" && !pending) onCancel();
       }}
     >
-      <p id={promptId} className="me-auto min-w-0 text-muted-foreground">
+      <p id={promptId} className="me-auto min-w-0 basis-full leading-relaxed text-muted-foreground">
         {look ? (
           <Icon
             name="AlertTriangle"
@@ -635,6 +779,7 @@ export function Confirm({
 export function pullRiskPrompt(
   { conflicted, overlapsUncommitted }: ActionRisk,
   branch?: string,
+  native = false,
 ): ReactNode {
   const name = branch ? <span className="font-semibold text-foreground">{branch}</span> : null;
   // Conflicted commits block a push. Markers in uncommitted files only need
@@ -643,7 +788,8 @@ export function pullRiskPrompt(
     <>
       {conflicted.length > 0 ? (
         <>
-          Pulling{name ? <> {name}</> : null} leaves conflicted commits in {listNames(conflicted)}.
+          Pulling{name ? <> {name}</> : null}{" "}
+          {native ? "may leave conflicts" : "leaves conflicted commits"} in {listNames(conflicted)}.
           Resolve them before pushing.
         </>
       ) : null}
@@ -722,27 +868,32 @@ type Confirmation = {
 };
 
 /**
- * Land's question. A branch of several commits is squashed into one first,
- * and a branch behind the target is pulled up to it first, so the question
- * says so: the pull rebases every applied branch, not only this one.
+ * Land's question describes publication, squashing, and how the checkout's
+ * driver handles a newer target.
  */
 function landConfirmation(
   mode: Extract<Mode, { kind: "land" }>,
   branch: Branch,
   behind: number,
+  native: boolean,
 ): Confirmation {
   const name = <span className="font-semibold text-foreground">{branch.name}</span>;
   const count = branch.commits.length;
   const squash = count > 1;
-  const pull = mode.risk ? (
-    <> Landing pulls the workspace first. {pullRiskPrompt(mode.risk)}</>
-  ) : behind > 0 ? (
-    <>
-      {" "}
-      The target has {behind === 1 ? "a new commit" : `${behind} new commits`}, so this pulls the
-      workspace first, which rebases every applied branch.
-    </>
-  ) : null;
+  const newerTargetAction = native
+    ? "creates the landing commit on top of the newer target."
+    : "pulls the workspace first, which rebases every applied branch.";
+  const pull =
+    mode.risk && !native ? (
+      <> Landing pulls the workspace first. {pullRiskPrompt(mode.risk, undefined, native)}</>
+    ) : behind > 0 ? (
+      <>
+        {" "}
+        The target has {behind === 1 ? "a new commit" : `${behind} new commits`}, so this{" "}
+        {newerTargetAction}
+      </>
+    ) : null;
+  const rewritesCommits = squash || pull !== null;
   const message = mode.message.trim();
   return {
     prompt: (
@@ -757,8 +908,11 @@ function landConfirmation(
         on the target branch? This pushes it to the remote without a PR and can't easily be undone.
         {pull}
         {/* The forge closes a review only once its own commits land, which a squash or a pull rewrites. */}
-        {(squash || pull !== null) && branch.reviewId !== null ? (
+        {rewritesCommits && branch.reviewId !== null ? (
           <> Its PR {branch.reviewId} stays open.</>
+        ) : null}
+        {native && rewritesCommits && branch.reviewId === null ? (
+          <> An existing PR may remain open after these commits are rewritten.</>
         ) : null}
       </>
     ),
@@ -784,14 +938,20 @@ function confirmationFor(
   branchesAbove: number,
   /** Commits the target has that the workspace lacks, as GitButler last fetched it. */
   behind: number,
+  native: boolean,
 ): Confirmation {
   const name = <span className="font-semibold text-foreground">{branch.name}</span>;
   switch (mode.kind) {
     case "land":
-      return landConfirmation(mode, branch, behind);
+      return landConfirmation(mode, branch, behind, native);
     case "delete":
       return {
-        prompt: mode.risk ? (
+        prompt: native ? (
+          <>
+            Delete {name}? This removes the local branch. The checkout stays at its current commit
+            with a detached HEAD, and its files are preserved. The remote branch and any PR stay.
+          </>
+        ) : mode.risk ? (
           <>
             Your uncommitted changes touch files {name} changed, so deleting it can write conflict
             markers into them.
@@ -805,7 +965,7 @@ function confirmationFor(
       };
     case "pull":
       return {
-        prompt: pullRiskPrompt(mode.risk, branch.name),
+        prompt: pullRiskPrompt(mode.risk, branch.name, native),
         label: "Pull anyway",
         action: { kind: "pull", branch: branch.name, accepted: mode.risk },
         tone: "default",
@@ -897,52 +1057,54 @@ function ActionRow({
   const busy = running !== null || requesting || blocked !== null;
   return (
     // A disabled button takes no hover, so the row says why its buttons are off.
-    <div className="flex flex-wrap items-center gap-1.5" title={blocked ?? undefined}>
-      {/* First: on a branch behind its remote, pulling is the safe way forward. */}
-      {available.pull ? (
-        <ActionButton
-          icon="ArrowDown"
-          busy={running === "pull"}
-          disabled={busy}
-          takeFocus={refocus === "pull"}
-          onClick={onPull}
-        >
-          Pull
-        </ActionButton>
-      ) : null}
-      {available.push === "none" ? null : (
-        <ActionButton
-          icon="ArrowUp"
-          busy={running === "push"}
-          disabled={busy}
-          takeFocus={refocus === "push"}
-          onClick={onPush}
-        >
-          {/* Rewritten commits replace the remote branch, so the label says so. */}
-          {available.push === "force" ? "Force push" : "Push"}
-        </ActionButton>
-      )}
-      {available.review ? (
-        <ActionButton icon="GitPullRequest" busy={requesting} disabled={busy} onClick={onReview}>
-          Create PR
-        </ActionButton>
-      ) : null}
-      {available.land ? (
-        <ActionButton
-          icon="GitMerge"
-          busy={running === "land"}
-          disabled={busy}
-          takeFocus={refocus === "land"}
-          onClick={onLand}
-        >
-          Land
-        </ActionButton>
-      ) : null}
+    <div className="flex flex-wrap items-start gap-2" title={blocked ?? undefined}>
+      <div className="flex min-w-0 flex-[1_1_12rem] flex-wrap items-center gap-1">
+        {/* First: on a branch behind its remote, pulling is the safe way forward. */}
+        {available.pull ? (
+          <ActionButton
+            icon="ArrowDown"
+            busy={running === "pull"}
+            disabled={busy}
+            takeFocus={refocus === "pull"}
+            onClick={onPull}
+          >
+            Pull
+          </ActionButton>
+        ) : null}
+        {available.push === "none" ? null : (
+          <ActionButton
+            icon="ArrowUp"
+            busy={running === "push"}
+            disabled={busy}
+            takeFocus={refocus === "push"}
+            onClick={onPush}
+          >
+            {/* Rewritten commits replace the remote branch, so the label says so. */}
+            {available.push === "force" ? "Force push" : "Push"}
+          </ActionButton>
+        )}
+        {available.review ? (
+          <ActionButton icon="GitPullRequest" busy={requesting} disabled={busy} onClick={onReview}>
+            Create PR
+          </ActionButton>
+        ) : null}
+        {available.land ? (
+          <ActionButton
+            icon="GitMerge"
+            busy={running === "land"}
+            disabled={busy}
+            takeFocus={refocus === "land"}
+            onClick={onLand}
+          >
+            Land
+          </ActionButton>
+        ) : null}
+      </div>
       {/* Apart from the rest and quiet, so it is never the button a hand drifts to. */}
       <Button
         variant="ghost"
         size="sm"
-        className={cn(ACTION, "ms-auto text-muted-foreground hover:text-destructive-text")}
+        className={cn(ACTION, "ms-auto shrink-0 text-muted-foreground hover:text-destructive-text")}
         disabled={busy}
         aria-label={`Delete ${branch}`}
         // oxlint-disable-next-line jsx-a11y/no-autofocus
@@ -953,6 +1115,53 @@ function ActionRow({
         Delete
       </Button>
     </div>
+  );
+}
+
+/** Keeps a draft visible while requiring a fresh acknowledgement of a changed branch. */
+function BranchConfirmation({
+  mode,
+  branch,
+  confirmation,
+  observed,
+  confirmed,
+  pending,
+  blocked,
+  onCancel,
+  onReview,
+  onConfirm,
+  onMessage,
+}: {
+  mode: Mode;
+  branch: Branch;
+  confirmation: Confirmation;
+  observed: WriteScope["observed"];
+  confirmed: WriteScope["observed"];
+  pending: boolean;
+  blocked: string | null | undefined;
+  onCancel: () => void;
+  onReview: () => void;
+  onConfirm: () => void;
+  onMessage: (message: string) => void;
+}) {
+  const changed = !sameObservation(confirmed, observed);
+  return (
+    <Confirm
+      key={JSON.stringify([questionKey(mode), confirmed])}
+      prompt={
+        changed
+          ? "This branch changed while the confirmation was open. Review the updated branch before continuing."
+          : confirmation.prompt
+      }
+      label={changed ? "Review updated branch" : confirmation.label}
+      pending={pending}
+      blocked={blocked ?? confirmation.blocked}
+      tone={confirmation.tone}
+      onCancel={onCancel}
+      onConfirm={changed ? onReview : onConfirm}
+    >
+      <SquashMessage mode={mode} branch={branch} pending={pending} onChange={onMessage} />
+    </Confirm>
   );
 }
 
@@ -983,6 +1192,7 @@ export function BranchActions({
   behind: number;
 }) {
   const [mode, setMode] = useState<Mode>(IDLE);
+  const [confirmed, setConfirmed] = useState<WriteScope["observed"]>();
   const [refocus, setRefocus] = useState<ModeKind>("idle");
   // For one render only: the button takes the focus as it mounts, and a poll
   // that later drops and restores it must not pull the focus there again.
@@ -990,6 +1200,9 @@ export function BranchActions({
     if (refocus !== "idle") setRefocus("idle");
   }, [refocus]);
   const action = useButAction(target);
+  const board = useBoardWorkspace();
+  const observed = writeScope(target, board).observed;
+  const native = board?.checkoutIdentity?.kind === "git";
   const review = useReviewRequest(target, branch.name);
   const footer = useFooterFocus(action.pending, review.pending);
   const available = availableFor(branch, landable, pushedWith);
@@ -999,6 +1212,7 @@ export function BranchActions({
     review.reset();
     // Back from a confirmation, focus returns to the button that opened it.
     setRefocus(next.kind === "idle" ? mode.kind : "idle");
+    setConfirmed(observed);
     setMode(next);
   };
   const run = (next: ButAction) => {
@@ -1006,7 +1220,10 @@ export function BranchActions({
     // How it went, "Already up to date." too, goes to the board's status line.
     action.run(
       next,
-      (result) => setMode(result.status === "confirm" ? askAbout(next, result.risk) : IDLE),
+      (result) => {
+        setConfirmed(observed);
+        setMode(result.status === "confirm" ? askAbout(next, result.risk) : IDLE);
+      },
       // The pull a land asked about may have run before it failed, so the
       // question is asked again from the board the failure leaves.
       () => setMode((current) => (current.kind === "land" ? { ...current, risk: null } : current)),
@@ -1026,35 +1243,26 @@ export function BranchActions({
   const confirmation =
     mode.kind === "idle"
       ? null
-      : confirmationFor(mode, branch, atRisk, force, branchesAbove, behind);
+      : confirmationFor(mode, branch, atRisk, force, branchesAbove, behind, native);
 
   return (
-    <div
-      ref={footer}
-      className="flex flex-col gap-1.5 border-t border-border bg-secondary/40 px-2.5 py-2"
-    >
+    <div ref={footer} className="flex flex-col gap-2 border-t border-border bg-muted/20 px-3 py-2">
       {confirmation ? (
-        <Confirm
-          // A new question mounts afresh, so focus starts on its Cancel, not
-          // on the button that was just clicked and now answers something else.
-          key={questionKey(mode)}
-          prompt={confirmation.prompt}
-          label={confirmation.label}
+        <BranchConfirmation
+          mode={mode}
+          branch={branch}
+          confirmation={confirmation}
+          observed={observed}
+          confirmed={confirmed}
           pending={action.pending}
-          blocked={action.blocked ?? confirmation.blocked}
-          tone={confirmation.tone}
+          blocked={action.blocked}
           onCancel={() => choose(IDLE)}
+          onReview={() => setConfirmed(observed)}
           onConfirm={() => run(confirmation.action)}
-        >
-          <SquashMessage
-            mode={mode}
-            branch={branch}
-            pending={action.pending}
-            onChange={(message) =>
-              setMode((current) => (current.kind === "land" ? { ...current, message } : current))
-            }
-          />
-        </Confirm>
+          onMessage={(message) =>
+            setMode((current) => (current.kind === "land" ? { ...current, message } : current))
+          }
+        />
       ) : (
         <ActionRow
           branch={branch.name}

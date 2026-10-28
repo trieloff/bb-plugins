@@ -1,36 +1,66 @@
-import { defineQuery } from "@bb-kit/core/rpc";
+import type { GitButlerContext } from "../lib/context.ts";
 import { z } from "zod";
-import { repositoryKeySchema, workspaceSchema, type Workspace } from "../../shared/schema.ts";
-import { HostOffline, hostClient, resolveTarget } from "../lib/target.ts";
+import {
+  checkoutSelectionSchema,
+  repositoryKeySchema,
+  workspaceSchema,
+  type Workspace,
+} from "../../shared/schema.ts";
+import { boardFor } from "../lib/board.ts";
+import {
+  HostOffline,
+  hostClient,
+  rememberLocation,
+  repositoryTarget,
+  resolveTarget,
+} from "../lib/target.ts";
 
-export const workspace = defineQuery({
+export const workspaceContract = {
   input: z
-    .object({ threadId: z.string().min(1), repositoryKey: repositoryKeySchema.optional() })
+    .object({
+      threadId: z.string().min(1),
+      checkout: checkoutSelectionSchema.optional(),
+      repositoryKey: repositoryKeySchema.optional(),
+    })
     .strict(),
   output: workspaceSchema,
-  async execute(ctx, { threadId, repositoryKey }) {
-    const { target, reason } = await resolveTarget(ctx.bb, threadId);
-    if (!target) return unavailable("noEnvironment", reason, null);
-    try {
-      const read = await hostClient(ctx.bb).call(
-        "workspace",
-        { environmentPath: target.environmentPath, ...(repositoryKey ? { repositoryKey } : {}) },
-        { hostId: target.hostId },
-      );
-      return { ...read, environmentId: target.environmentId };
-    } catch (error) {
-      // A laptop that sleeps is a passing state, not a failure. As an `error`
-      // answer it keeps the last board on screen, without a retry or a server
-      // warning on every poll.
-      if (!(error instanceof HostOffline)) throw error;
-      return unavailable(
-        "error",
-        `${error.message} The workspace loads when it reconnects.`,
-        target.environmentId,
-      );
+};
+
+export async function workspace(
+  ctx: GitButlerContext,
+  { threadId, checkout, repositoryKey }: z.output<typeof workspaceContract.input>,
+): Promise<z.input<typeof workspaceContract.output>> {
+  const { target, reason } = await resolveTarget(ctx.bb, threadId, checkout, repositoryKey);
+  if (!target) return unavailable("noEnvironment", reason, null);
+  try {
+    const read = await hostClient(ctx.bb).call(
+      "workspace",
+      repositoryTarget(target, repositoryKey),
+      { hostId: target.hostId },
+    );
+    // Where the board was read is where its subthread records and its
+    // selected checkout's next write look first.
+    if (read.repositoryKey !== null && read.checkoutIdentity) {
+      const { path, commonDir } = read.checkoutIdentity;
+      rememberLocation(ctx.bb, target, repositoryKey, {
+        key: read.repositoryKey,
+        path,
+        commonDir,
+      });
     }
-  },
-});
+    return boardFor(read, target);
+  } catch (error) {
+    // A laptop that sleeps is a passing state, not a failure. As an `error`
+    // answer it keeps the last board on screen, without a retry or a server
+    // warning on every poll.
+    if (!(error instanceof HostOffline)) throw error;
+    return unavailable(
+      "error",
+      `${error.message} The workspace loads when it reconnects.`,
+      target.environmentId,
+    );
+  }
+}
 
 function unavailable(
   state: "noEnvironment" | "error",

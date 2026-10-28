@@ -9,7 +9,7 @@ import hostEntry from "./host.ts";
 
 const host = experimental_createHostEntryHarness(hostEntry);
 const noise =
-  "source: Error encountered while sourcing file '/Users/smsunarto/.unity/env.fish':\n" +
+  "source: Error encountered while sourcing file '/Users/example/.unity/env.fish':\n" +
   "source: No such file or directory\n";
 const environment = ["SHELL", "GIT_CONFIG_GLOBAL", "GIT_CONFIG_NOSYSTEM"] as const;
 const original = Object.fromEntries(environment.map((name) => [name, process.env[name]]));

@@ -6,6 +6,7 @@ import {
   useRealtime,
   useRealtimeConnectionState,
 } from "@get-bb/plugin-sdk/app";
+import { skipToken, useQuery } from "@tanstack/react-query";
 import {
   type ReactNode,
   useCallback,
@@ -16,13 +17,10 @@ import {
   useState,
 } from "react";
 import { toast } from "sonner";
+import { CodeThemeProvider } from "../lib/highlight.tsx";
 import type { InfoOutput } from "../../shared/contracts/api-tunnel.ts";
 import { CHANNELS, changedPayload } from "../../shared/contracts/channels.ts";
 import { NAV_PANEL_PATH, PANEL_ACTION_ID } from "../../shared/contracts/panel.ts";
-import {
-  SESSION_MENTION_PROVIDER,
-  sessionMentionId,
-} from "../../shared/contracts/selection-handoff.ts";
 import {
   type ReviewApiSummary,
   type ReviewCanvasBridge,
@@ -30,19 +28,21 @@ import {
   type ReviewSourceView,
   ReviewApiClient,
 } from "../../shared/vendor/review-protocol/src/index.ts";
-import { registerHandoffSink } from "../bridge/agent-handoff.ts";
+import { handoffParts, registerHandoffSink } from "../bridge/agent-handoff.ts";
 import { createBbBridge } from "../bridge/bb-bridge.ts";
 import { createSurfaceEvents } from "../bridge/events.ts";
 import { type LiveHub, createLiveHub } from "../bridge/live-watch.ts";
 import { PortalHost, createPortals } from "../bridge/portals.tsx";
 import { Button } from "../components/ui/button.tsx";
 import { UNAVAILABLE_TITLE } from "../lib/whiteboard-info.tsx";
-import { type WhiteboardRpcClient, rpc } from "../rpc.ts";
+import { queryClient } from "../query.ts";
+import { type WhiteboardRpcClient, useWhiteboardRpc } from "../rpc.ts";
 import "../styles/index.css";
 import { ApiCanvas } from "../vendor/review/app/src/api-canvas.tsx";
 import { createReviewFindHost } from "../vendor/review/app/src/review-find.tsx";
 import { ReviewHome } from "../vendor/review/app/src/review-home-view.tsx";
 import { ReviewContainerProvider } from "../vendor/review/app/src/review-root-context.tsx";
+import { createCatalogEdits } from "./catalog.ts";
 import { EmptyState } from "./empty-state.tsx";
 
 /**
@@ -268,46 +268,64 @@ function HomeView({
   client,
   info,
   onOpen,
+  threadId,
 }: {
   client: ReviewApiClient;
   info: InfoOutput;
   onOpen(review: ReviewApiSummary): void;
+  threadId: string | undefined;
 }) {
-  const [reviews, setReviews] = useState<readonly ReviewApiSummary[]>();
   const [error, setError] = useState<string>();
   const mode = catalogMode(info);
+  // The live stream refreshes this cache. Keep its last result across page
+  // navigation, scoped to the thread whose scratchpad the server includes.
+  const queryKey = useMemo(
+    () => ["whiteboard", "catalog", threadId ?? null, mode],
+    [threadId, mode],
+  );
+  const catalog = useMemo(() => createCatalogEdits(queryKey), [queryKey]);
+  const { data: reviews } = useQuery<readonly ReviewApiSummary[]>(
+    { queryKey, queryFn: skipToken },
+    queryClient,
+  );
   useEffect(() => {
     const abort = new AbortController();
     void client.follow<ReviewApiSummary[]>(
       null,
       abort.signal,
       (next) => {
-        setReviews(next);
+        catalog.receive(next);
         setError(undefined);
       },
       (cause) => setError(cause instanceof Error ? cause.message : String(cause)),
       mode,
     );
     return () => abort.abort();
-  }, [client, mode]);
-  const command = useCallback(
-    async (operation: Record<string, string>) => {
-      await client.post("/commands", { commandId: crypto.randomUUID(), operation });
-    },
-    [client],
-  );
+  }, [client, mode, catalog]);
+  const remove = (review: ReviewApiSummary) =>
+    catalog.command(review.reviewId, "delete", () =>
+      client.post("/commands", {
+        commandId: crypto.randomUUID(),
+        operation: { type: "delete", reviewId: review.reviewId },
+      }),
+    );
+  // ReviewHome reports a failed delete itself, and swallows the other two.
+  const attention = (review: ReviewApiSummary, action: "dismiss" | "restore") =>
+    catalog
+      .command(review.reviewId, action, () => postAttention(client, review.reviewId, action))
+      .catch((cause: unknown) => {
+        console.warn(`[whiteboard] Could not ${action} session:`, cause);
+        toast.error(`Could not ${action} the Whiteboard. Try again.`);
+        throw cause;
+      });
   if (!reviews) return error ? <EmptyState title={UNAVAILABLE_TITLE} description={error} /> : null;
   return (
     <ReviewHome
       reviews={reviews}
       onOpen={onOpen}
-      onDelete={(review) => command({ type: "delete", reviewId: review.reviewId })}
-      onDismiss={(review) =>
-        command({ type: "attention", reviewId: review.reviewId, action: "dismiss" })
-      }
-      onRestore={(review) =>
-        command({ type: "attention", reviewId: review.reviewId, action: "restore" })
-      }
+      onDelete={remove}
+      onDismiss={(review) => attention(review, "dismiss")}
+      onRestore={(review) => attention(review, "restore")}
     />
   );
 }
@@ -322,7 +340,7 @@ export function WhiteboardMount({
   threadId?: string;
   info: InfoOutput;
 }) {
-  const rpcClient = rpc.useClient();
+  const rpcClient = useWhiteboardRpc();
   const navigate = useStableNavigate();
   const composer = useComposer();
   const hub = useLiveHub(rpcClient);
@@ -381,12 +399,8 @@ export function WhiteboardMount({
   useEffect(() => {
     if (!container) return;
     return registerHandoffSink(container, (handoff) => {
-      composer.addQuote(handoff.quote);
-      composer.insertMention({
-        provider: SESSION_MENTION_PROVIDER,
-        id: sessionMentionId(handoff),
-        label: handoff.title,
-      });
+      composer.insert(handoffParts(handoff), { at: "end", block: true });
+      composer.focus();
       if (!threadId) navigate.toCompose({ focusPrompt: true });
     });
   }, [container, composer, navigate, threadId]);
@@ -421,7 +435,7 @@ export function WhiteboardMount({
         setSourceView={setSourceView}
       />
     ) : (
-      <HomeView client={client} info={info} onOpen={openSession} />
+      <HomeView client={client} info={info} onOpen={openSession} threadId={threadId} />
     );
   }
 
@@ -439,7 +453,9 @@ export function WhiteboardMount({
       >
         <div className="review-theme-host review-app--theme-light">
           {container ? (
-            <ReviewContainerProvider container={container}>{body}</ReviewContainerProvider>
+            <ReviewContainerProvider container={container}>
+              <CodeThemeProvider>{body}</CodeThemeProvider>
+            </ReviewContainerProvider>
           ) : null}
         </div>
         <PortalHost portals={portals} />

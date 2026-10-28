@@ -16,7 +16,7 @@ import {
   type LimitDraftCommit,
 } from "../shared/limits.ts";
 import { LOAD_SAMPLE_MS, parsePercent, type LoadLimits } from "../shared/load.ts";
-import { rpc } from "./rpc.ts";
+import { useThreadLimitRpc } from "./rpc.ts";
 
 type SaveState = "idle" | "saving" | "saved" | "error";
 
@@ -45,7 +45,7 @@ function draftsFor(view: ConfigurationView): Record<string, string> {
 }
 
 function ThreadLimitSettings() {
-  const client = rpc.useClient();
+  const client = useThreadLimitRpc();
   const [view, setView] = useState<ConfigurationView | null>(null);
   const [drafts, setDrafts] = useState<Record<string, string>>({});
   const [saveState, setSaveState] = useState<SaveState>("idle");
@@ -61,7 +61,7 @@ function ThreadLimitSettings() {
 
   const refetch = useCallback(() => {
     if (savingRef.current) return;
-    void client.getConfiguration().then(
+    void client.call("getConfiguration", {}).then(
       (configuration) => {
         if (!activeRef.current || savingRef.current) return;
         applyView(configuration);
@@ -90,7 +90,7 @@ function ThreadLimitSettings() {
     setSaveState("saving");
     setError(null);
     try {
-      const saved = await client.setConfiguration(next);
+      const saved = await client.call("setConfiguration", next);
       if (!activeRef.current) return;
       applyView(saved);
       setSaveState("saved");

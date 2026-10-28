@@ -73,8 +73,10 @@ the nearest byte.
 
 ## Verification
 
-Launch a run with `.agents/skills/verify-bb-plugins/scripts/control`, source its
-`run.env`, then run:
+Use the BB build under test following `AGENTS.md`. Set
+`BB_APP_URL` to its app URL, `BROWSER_SESSION` to your browser session,
+and `ARTIFACT_DIR` to an ignored evidence directory. Select bb Monokai and Dark
+appearance in that browser, then run:
 
 ```sh
 bun plugins/monokai/scripts/audit-control-surfaces.ts \
@@ -91,7 +93,7 @@ its animation completes. It writes the measurements and a matrix screenshot.
 
 The matrix verifies the CSS composition contract, not arbitrary host component
 behavior. Real settings dropdown, input focus, mobile layout, and theme
-switching still need the isolated app checks. Text ratios are representative
+switching still need live app checks. Text ratios are representative
 measurements, not a blanket accessibility verdict.
 
 For the wider neutral surface contract, run:
@@ -102,7 +104,7 @@ bun plugins/monokai/scripts/audit-theme-surfaces.ts \
 ```
 
 This mounts user bubbles, composer/context wrappers, annotation banners, embed
-headers, Last turn headings, and inline code on four parent grounds. It asserts
-28 alpha combinations, transparent layout children, and the opaque sticky Git
+headers and inline code on four parent grounds. It asserts
+24 alpha combinations, transparent layout children, and the opaque sticky Git
 header. These fixtures exercise the shipped selectors. They do not replace
 checking real conversation and diff rendering after BB upgrades.

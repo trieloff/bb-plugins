@@ -1,11 +1,17 @@
 import { useCallback } from "react";
 import { experimental_Icon as Icon, useComposer } from "@get-bb/plugin-sdk/app";
-import { useBoardRepository } from "./board-context.tsx";
+import { useBoardRepository, useBoardWorkspace, useNativeAgentPrompts } from "./board-context.tsx";
 import { CONTROL_HOVER_TRANSITION } from "./components/ui/motion.ts";
 import { cn } from "./lib/utils.ts";
 
+/** `text` as a Markdown quote, ending on a new line so the reader's own words follow it unquoted. */
+function quoteMarkdown(text: string): string {
+  const lines = text.replace(/\r\n?/gu, "\n").trim().split("\n");
+  return `${lines.map((line) => (line.length > 0 ? `> ${line}` : ">")).join("\n")}\n`;
+}
+
 /**
- * Quotes `text` into the thread's composer, which also focuses it, so the
+ * Quotes `text` at the end of the thread's composer and focuses it, so the
  * reader can ask the agent about a commit, file, or branch. The panel never
  * rewrites history itself, so this is also how a reader asks for that.
  *
@@ -19,11 +25,31 @@ import { cn } from "./lib/utils.ts";
 export function useAskAgent(): ((text: string) => void) | null {
   const composer = useComposer();
   const repository = useBoardRepository();
+  const board = useBoardWorkspace();
+  const checkout = board?.checkout;
+  const native = board?.checkoutIdentity?.kind === "git";
+  const prompts = useNativeAgentPrompts();
+  const versionControl = native ? "Git" : "GitButler";
   const ask = useCallback(
-    (text: string) => composer.addQuote(repository ? `${text}\n\nRepository: ${repository}` : text),
-    [composer, repository],
+    (text: string) => {
+      const context = [
+        repository ? `Repository: ${repository}` : "",
+        checkout
+          ? `Checkout: ${native ? JSON.stringify(checkout.path) : checkout.path}\nMachine: ${checkout.hostId}\nVersion control: ${versionControl}`
+          : "",
+        native ? (prompts?.guidance ?? "") : "",
+      ]
+        .filter(Boolean)
+        .join("\n");
+      composer.insert(quoteMarkdown(context ? `${text}\n\n${context}` : text), {
+        at: "end",
+        block: true,
+      });
+      composer.focus();
+    },
+    [composer, repository, checkout, versionControl, native, prompts],
   );
-  return composer.scope.kind === "new-thread" ? null : ask;
+  return composer.scope.kind === "new-thread" || (native && !prompts) ? null : ask;
 }
 
 /** An icon button that quotes `text` to the agent. Hidden when there is no thread to ask. */

@@ -1,6 +1,6 @@
 // Ported from bb's concurrency-limit plugin (plugins/concurrency-limit/
 // server.test.ts at desktop-v0.46.1), so the copy is held to the original's
-// behaviour. Differences are marked where bb-kit's CLI or the pinned-thread
+// behaviour. Differences are marked where the CLI or the pinned-thread
 // exemption change an expectation.
 import type {
   BbPluginApi,
@@ -165,7 +165,7 @@ describe("configuration", () => {
     });
 
     // The copy adds load limits and each host's load sample to the view.
-    await expect(harness.behavior.callRpc("getConfiguration")).resolves.toEqual({
+    await expect(harness.behavior.callRpc("getConfiguration", {})).resolves.toEqual({
       globalLimit: null,
       hostOverrides: [],
       loadLimits: { cpuBusyPercent: 85, memoryFreePercent: 10 },
@@ -246,7 +246,7 @@ describe("configuration", () => {
     await expect(bb.storage.kv.get("host-capacities")).resolves.toEqual([
       { hostId: "host-a", availableParallelism: 12 },
     ]);
-    await expect(harness.behavior.callRpc("getConfiguration")).resolves.toMatchObject({
+    await expect(harness.behavior.callRpc("getConfiguration", {})).resolves.toMatchObject({
       hosts: [
         {
           id: "host-a",
@@ -555,7 +555,7 @@ describe("load limits", () => {
     const fake = await setup({ hosts: [hostRecord("host-a")], ...options });
     const sampler = fake.harness.behavior.runService("load-sampler");
     await waitFor(async () => {
-      const view = await fake.harness.behavior.callRpc("getConfiguration");
+      const view = await fake.harness.behavior.callRpc("getConfiguration", {});
       expect((view as { hosts: { load: unknown }[] }).hosts[0]?.load).not.toBeNull();
     });
     return {

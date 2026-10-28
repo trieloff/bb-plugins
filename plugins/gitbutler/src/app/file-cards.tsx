@@ -8,7 +8,7 @@ import {
   useRef,
   useState,
 } from "react";
-import { pluginQueryClient } from "@bb-kit/core/rpc/query";
+import { queryClient } from "./query.ts";
 import {
   experimental_Icon as Icon,
   experimental_useCodeTheme as useCodeTheme,
@@ -17,9 +17,16 @@ import {
 import type { ExperimentalFileOpenOptions } from "@get-bb/plugin-sdk/app";
 import { getSingularPatch } from "@pierre/diffs";
 import { FileDiff } from "@pierre/diffs/react";
-import { keepPreviousData } from "@tanstack/react-query";
-import type { ChangeKind, FilePatch, PatchSource, Workspace } from "../shared/schema.ts";
+import { keepPreviousData, useQuery } from "@tanstack/react-query";
+import type {
+  ChangeKind,
+  CheckoutSelection,
+  FilePatch,
+  PatchSource,
+  Workspace,
+} from "../shared/schema.ts";
 import { AskAgentButton } from "./ask-agent.tsx";
+import { useBoardWorkspace } from "./board-context.tsx";
 import { CONTROL_HOVER_TRANSITION } from "./components/ui/motion.ts";
 import { CopyButton } from "./copy-button.tsx";
 import { ChangedFilesCard, FileList, LineStats, fileOrder, useListMode } from "./file-list.tsx";
@@ -27,7 +34,7 @@ import { shortId } from "./format.ts";
 import { cn } from "./lib/utils.ts";
 import { FileRowsSkeleton, Notice, errorText } from "./notice.tsx";
 import { COMMIT_QUERY, REFRESH_INTERVAL_MS } from "./query-client.ts";
-import { rpc } from "./rpc.ts";
+import { rpcQueryKey, useGitButlerRpc } from "./rpc.ts";
 
 /** Room left above a file scrolled to, so its card's top edge stays in view. */
 const SCROLL_MARGIN_PX = 8;
@@ -93,7 +100,17 @@ export type OpenFile = (path: string, line: number | null) => void;
  */
 export function filePreview(
   workspace: FileWorkspace | undefined,
+  checkout?: CheckoutSelection,
 ): ((path: string, line: number | null) => ExperimentalFileOpenOptions) | null {
+  if (checkout)
+    return (path, line) => ({
+      target: {
+        kind: "host",
+        hostId: checkout.hostId,
+        path: `${checkout.path.replace(/[\\/]$/, "")}/${path}`,
+      },
+      location: line === null ? null : { kind: "line", line, column: null },
+    });
   const environmentId = workspace?.environmentId;
   const repositoryKey = workspace?.repositoryKey;
   if (!environmentId || !repositoryKey) return null;
@@ -114,16 +131,17 @@ export function filePreview(
  */
 export function useOpenFile(workspace: FileWorkspace | undefined): OpenFile | null {
   const navigate = useBbNavigate();
+  const checkout = useBoardWorkspace()?.checkout;
   const environmentId = workspace?.environmentId ?? null;
   const repositoryKey = workspace?.repositoryKey ?? null;
   return useMemo(() => {
-    const preview = filePreview({ environmentId, repositoryKey });
+    const preview = filePreview({ environmentId, repositoryKey }, checkout);
     // bb hosts from before the preview have no such method.
     if (!preview || typeof navigate.experimental_openFilePreview !== "function") return null;
     return (path, line) => {
       navigate.experimental_openFilePreview(preview(path, line));
     };
-  }, [navigate, environmentId, repositoryKey]);
+  }, [navigate, environmentId, repositoryKey, checkout]);
 }
 
 const ICON_BUTTON = cn(
@@ -389,6 +407,26 @@ const FileCard = memo(function FileCard({
 // is refreshed on the panel's usual cadence.
 const WORKTREE_PATCHES = { staleTime: REFRESH_INTERVAL_MS } as const;
 
+/** Shared by intent prefetch and visible diffs, including the workspace read. */
+function usePatchesQuery(threadId: string, repositoryKey: string | undefined, source: PatchSource) {
+  const client = useGitButlerRpc();
+  const workspace = useBoardWorkspace();
+  // No key holding `undefined`: the call is sent as strict JSON.
+  const input = {
+    threadId,
+    ...(repositoryKey === undefined ? {} : { repositoryKey }),
+    source,
+    ...(workspace?.checkout ? { checkout: workspace.checkout } : {}),
+  };
+  return {
+    // A thread can move while a request is in flight, and a commit cached in
+    // one checkout may not exist in the next. Keep the RPC prefix for refresh.
+    queryKey: [...rpcQueryKey("patches", input), workspace],
+    queryFn: () => client.call("patches", input),
+    ...(source.kind === "commit" ? COMMIT_QUERY : WORKTREE_PATCHES),
+  };
+}
+
 /** Long enough that a pointer sweeping down the list does not fetch every row it crosses. */
 const INTENT_DELAY_MS = 75;
 
@@ -402,18 +440,13 @@ export function usePatchesIntent(
   repositoryKey: string | undefined,
   source: PatchSource,
 ) {
-  const client = rpc.useClient();
+  const query = usePatchesQuery(threadId, repositoryKey, source);
   const timer = useRef<number | undefined>(undefined);
   useEffect(() => () => window.clearTimeout(timer.current), []);
   const start = () => {
     window.clearTimeout(timer.current);
     timer.current = window.setTimeout(() => {
-      const input = { threadId, repositoryKey, source };
-      void pluginQueryClient.prefetchQuery({
-        queryKey: rpc.patches.queryKey(input),
-        queryFn: () => client.patches(input),
-        ...(source.kind === "commit" ? COMMIT_QUERY : WORKTREE_PATCHES),
-      });
+      void queryClient.prefetchQuery(query);
     }, INTENT_DELAY_MS);
   };
   const stop = () => window.clearTimeout(timer.current);
@@ -437,12 +470,13 @@ export function usePatches(
   options: { keepPrevious?: boolean; paths?: readonly string[] } = {},
 ) {
   const { keepPrevious = false, paths } = options;
-  const patches = rpc.patches.useQuery(
-    { threadId, repositoryKey, source },
-    source.kind === "commit"
-      ? { ...COMMIT_QUERY, placeholderData: keepPrevious ? keepPreviousData : undefined }
-      : { ...WORKTREE_PATCHES, refetchInterval: REFRESH_INTERVAL_MS },
-  );
+  const query = usePatchesQuery(threadId, repositoryKey, source);
+  const patches = useQuery({
+    ...query,
+    ...(source.kind === "commit"
+      ? { placeholderData: keepPrevious ? keepPreviousData : undefined }
+      : { refetchInterval: REFRESH_INTERVAL_MS }),
+  });
   const all = patches.data?.files;
   const files = useMemo(() => {
     if (!all || !paths) return all;

@@ -32,14 +32,17 @@ import {
   sessionSummarySchema,
   storedAnnotationSchema,
 } from "./lib/afs.ts";
+import { STREAM_HEARTBEAT_MS, STREAM_RETRY_MS } from "./lib/event-stream.ts";
 import { projectIdFromRoute, threadIdFromRoute } from "./lib/route.ts";
 import {
+  ANNOTATION_MENTION_PROVIDER,
   annotationMentionItemId,
   annotationMatchesMentionQuery,
   annotationMentionLabel,
   annotationSourceLabel,
   parseAnnotationMentionItemId,
   threadDisplayTitle,
+  threadlessAnnotationMentionIds,
 } from "./lib/staging-display.ts";
 import {
   renderAnnotation,
@@ -87,7 +90,7 @@ import {
   threadTurnInProgress,
   turnAssignmentPhase,
 } from "./lib/delivery.ts";
-import { instructionFiles } from "@bb-kit/core/instructions";
+import { instructionFiles } from "@bb-plugins/instructions";
 
 // Agent-facing text, editable in the Prompt Editor plugin.
 const files = instructionFiles(import.meta.url);
@@ -136,12 +139,12 @@ export const rpcContract = defineRpcContract({
   },
   pullSession: {
     experimental_description:
-      "Return a session's annotations and config when the cursor moved past the caller's.",
+      "Return a session's config, and its annotations only when the cursor moved past the caller's.",
     input: z.object({ sessionId: z.string(), cursor: z.number().int() }).strict(),
     output: z.object({
       cursor: z.number().int(),
       changed: z.boolean(),
-      annotations: z.array(storedAnnotationSchema),
+      annotations: z.array(storedAnnotationSchema).optional(),
       config: configSchema,
     }),
   },
@@ -289,7 +292,7 @@ export default async function plugin(bb: BbPluginApi) {
   }
 
   bb.ui.registerMentionProvider({
-    id: "annotation",
+    id: ANNOTATION_MENTION_PROVIDER,
     label: "Annotations",
     async search({ query, threadId }) {
       const annotations = listAnnotations(db, { limit: null })
@@ -449,6 +452,42 @@ export default async function plugin(bb: BbPluginApi) {
     return origin ? { ...rest, ...origin } : rest;
   }
 
+  // A pill from the new-thread composer names no thread, so `resolve` cannot
+  // assign it. The thread exists by the time its first message is dispatched;
+  // assign those annotations there. A start on a running thread queues behind
+  // its turn, so it re-stages after the next turn, as a queued send does.
+  // Claims are idempotent across re-attempts. Assignment is bookkeeping and a
+  // throwing hook fails the send, so errors are logged and the send proceeds.
+  bb.experimental_hooks.on("message.dispatch", ({ thread, input, attempt }) => {
+    try {
+      const phase =
+        attempt === "start-turn" && thread.status === "active"
+          ? "awaiting-start"
+          : "awaiting-finish";
+      let assigned = 0;
+      for (const annotationId of threadlessAnnotationMentionIds(input.blocks, bb.pluginId)) {
+        const claim = claimStagedAnnotations(db, {
+          annotationIds: [annotationId],
+          threadId: thread.id,
+        });
+        if (claim.outcome === "stale") continue;
+        completeDispatch(db, claim.dispatch.id, { reappearAfterTurn: phase });
+        assigned += 1;
+      }
+      if (assigned > 0) {
+        broadcast({ type: "routing", sessionId: null });
+        bb.log.info(
+          `assigned ${assigned} mentioned annotation${assigned === 1 ? "" : "s"} to ${thread.id}`,
+        );
+      }
+    } catch (error) {
+      bb.log.warn(
+        `could not assign mentioned annotations to ${thread.id}: ${error instanceof Error ? error.message : String(error)}`,
+      );
+    }
+    return { action: "proceed" };
+  });
+
   bb.events.on("thread.active", ({ thread }) => {
     advanceTurnAssignments(db, thread.id);
   });
@@ -513,21 +552,26 @@ export default async function plugin(bb: BbPluginApi) {
       start(controller) {
         self = controller;
         streams.add(controller);
+        // `retry` sets how soon EventSource reconnects after a dropped stream.
         controller.enqueue(
-          encoder.encode(`event: hello\ndata: ${JSON.stringify({ cursor: currentSeq(db) })}\n\n`),
+          encoder.encode(
+            `retry: ${STREAM_RETRY_MS}\nevent: hello\ndata: ${JSON.stringify({ cursor: currentSeq(db) })}\n\n`,
+          ),
         );
         // An idle stream gets dropped by proxies and by the tunnel used for
-        // remote bb access; a comment frame is the cheapest thing that keeps
-        // it open and costs the client nothing to parse.
+        // remote bb access, and a relay can also hold a dead one open. The
+        // heartbeat is a named event, not a comment, because EventSource hides
+        // comments from the page: the toolbar reads its silence as a dead
+        // stream and reopens it (lib/toolbar.ts).
         heartbeats.set(
           controller,
           setInterval(() => {
             try {
-              controller.enqueue(encoder.encode(`: ping\n\n`));
+              controller.enqueue(encoder.encode(`event: ping\ndata: {}\n\n`));
             } catch {
               dropStream(controller);
             }
-          }, 25_000),
+          }, STREAM_HEARTBEAT_MS),
         );
       },
       cancel() {
@@ -708,14 +752,18 @@ export default async function plugin(bb: BbPluginApi) {
 
       async pullSession(input) {
         const cursor = sessionCursor(db, input.sessionId);
+        const config = await readConfig();
+        // Every open toolbar asks on each change and on its safety-net timer,
+        // and most asks find nothing new. Those carry no list.
+        if (cursor <= input.cursor) return { cursor, changed: false, config };
         return sanitizeJson({
           cursor,
-          changed: cursor > input.cursor,
+          changed: true,
           annotations: listAnnotations(db, {
             sessionId: input.sessionId,
             limit: null,
           }),
-          config: await readConfig(),
+          config,
         });
       },
 

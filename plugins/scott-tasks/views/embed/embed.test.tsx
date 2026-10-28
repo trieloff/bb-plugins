@@ -2,7 +2,7 @@
 import { cleanup, fireEvent, waitFor } from "@testing-library/react";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { loadPluginApp, renderSlot } from "@get-bb/plugin-sdk/testing/app";
-import { makeTask } from "../../test-fixtures.js";
+import { makeTask, rpcInput } from "../../test-fixtures.js";
 
 if (!window.matchMedia) {
   window.matchMedia = (query: string) => ({
@@ -68,10 +68,9 @@ describe("Tasks app slots", () => {
   it("registers the task directive card and thread panel action", () => {
     expect(app.messageDirectives).toHaveLength(1);
     expect(app.messageDirectives[0]?.id).toBe("task");
-    expect(app.threadPanelActions[0]).toMatchObject({
-      id: "task",
-      title: "Task",
-    });
+    expect(app.tabs.filter((tab) => tab.context.kind === "thread")).toMatchObject([
+      { context: { kind: "thread" }, availability: "action", id: "task", title: "Task" },
+    ]);
   });
 });
 
@@ -197,10 +196,18 @@ describe("Task directive card", () => {
 
   it("refetches on matching realtime payloads and ignores unrelated ones", async () => {
     const slot = renderSlot(app.messageDirectives[0]!, directiveProps({ key: "TSK-4" }), {
-      rpc: { getTaskByKey: () => ({ task }) },
+      rpc: {
+        getTaskByKey: () => ({ task }),
+        getTask: (input: unknown) => ({ task: rpcInput(input).taskId === TASK_ID ? task : null }),
+      },
     });
     await slot.findByText("Ship task embeds");
-    const calls = () => slot.rpcCalls.filter((call) => call.method === "getTaskByKey").length;
+    const calls = () =>
+      slot.rpcCalls.filter(
+        (call) =>
+          call.method === "getTaskByKey" ||
+          (call.method === "getTask" && (call.input as { taskId: string }).taskId === TASK_ID),
+      ).length;
     const baseline = calls();
 
     await slot.emitRealtime("tasks:changed", {
@@ -281,5 +288,72 @@ describe("Task embed panel", () => {
       { rpc: {} },
     );
     slot.getByText("Open a task card from a message to view it here.");
+  });
+});
+
+describe("Thread Info tasks section", () => {
+  const infoProps = { threadId: "thr_worker", projectId: "proj_1", environment: null };
+  const link = {
+    id: "01HZZZZZZZZZZZZZZZZZZZZZH1",
+    taskId: TASK_ID,
+    threadId: "thr_worker",
+    presetName: "Sonnet · high",
+    title: "Worker",
+    liveStatus: "working" as const,
+    attachedAt: "2026-07-15T00:00:00.000Z",
+    updatedAt: "2026-07-15T00:00:00.000Z",
+  };
+  const linkedTasks = (input: unknown) => {
+    const { taskIds } = rpcInput(input);
+    return {
+      tasks: [task].filter((entry) => !Array.isArray(taskIds) || taskIds.includes(entry.id)),
+    };
+  };
+
+  it("registers in bb's related group", () => {
+    expect(app.threadInfoSections).toMatchObject([{ id: "tasks", group: "1_related", order: 5 }]);
+  });
+
+  it("lists the thread's tasks and opens one beside the thread", async () => {
+    const openThreadPanel = vi.fn(() => true);
+    const slot = renderSlot(app.threadInfoSections[0]!, infoProps, {
+      openThreadPanel,
+      rpc: {
+        listTaskThreadsByThread: () => ({ taskThreads: [link] }),
+        listTasks: linkedTasks,
+      },
+    });
+
+    fireEvent.click(await slot.findByText("Ship task embeds"));
+    expect(slot.rpcCalls).toContainEqual({
+      method: "listTaskThreadsByThread",
+      input: { threadId: "thr_worker" },
+    });
+    expect(slot.getByText("TSK-4")).toBeTruthy();
+    expect(openThreadPanel).toHaveBeenCalledWith({
+      actionId: "task",
+      title: "TSK-4",
+      params: { taskKey: "TSK-4" },
+    });
+  });
+
+  it("stays hidden until a task is attached to the thread", async () => {
+    let links: (typeof link)[] = [];
+    const slot = renderSlot(app.threadInfoSections[0]!, infoProps, {
+      rpc: {
+        listTaskThreadsByThread: () => ({ taskThreads: links }),
+        listTasks: linkedTasks,
+      },
+    });
+    await waitFor(() =>
+      expect(
+        slot.rpcCalls.filter(({ method }) => method === "listTaskThreadsByThread"),
+      ).toHaveLength(1),
+    );
+    expect(slot.container.textContent).toBe("");
+
+    links = [link];
+    await slot.behavior.emitRealtime("threads:changed", { taskId: TASK_ID });
+    expect(await slot.findByText("Ship task embeds")).toBeTruthy();
   });
 });

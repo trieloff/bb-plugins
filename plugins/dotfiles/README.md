@@ -10,7 +10,7 @@
 **Browse, edit, and sync one dotfiles repo from a bb panel.**
 
 ![personal](https://img.shields.io/badge/status-personal%20%C2%B7%20unsupported-E34671?style=flat-square)
-![bb 0.44+](https://img.shields.io/badge/bb-0.44%2B-88C0D0?style=flat-square)
+![bb 0.47+](https://img.shields.io/badge/bb-0.47%2B-88C0D0?style=flat-square)
 ![macOS · Linux](https://img.shields.io/badge/platform-macOS%20%C2%B7%20Linux-3FA266?style=flat-square)
 
 </div>
@@ -41,7 +41,7 @@ browser, and that machine can all be different computers.
 
 ## Requirements
 
-- bb 0.44+
+- bb 0.47+
 - macOS or Linux. There is no Windows path
 - On each machine the panel acts on: `git` on the bb host daemon's `PATH`, and `mise`
   on `PATH` inside that machine's login shell
@@ -150,17 +150,17 @@ start-up errors cannot leak into the dirty list or the diff.
 
 ```sh
 bun install
-bun run dev        # watch + rebuild against the dev bb instance
+bun run dev        # watch + rebuild against the BB selected by the CLI
 bun run lint
 bun run typecheck
 bun run test       # node --test --import tsx
-bun run check      # @bb-kit/core static wiring check
 bun run build      # bb plugin build . — needs the bb CLI on PATH
-bun run verify     # lint + typecheck + tests + check + build
+bun run verify     # lint + typecheck + tests + build
 ```
 
-The plugin is written on `@bb-kit/core`. `src/server/server.ts` is the
-composition root: it declares the plugin id, the RPC, and the CLI. `src/server/git.ts`
+The plugin is written on the raw `@get-bb/plugin-sdk`. `src/server/server.ts` is the
+composition root: it declares the RPC contract, registers each RPC handler and CLI
+command, and wires Sentry reporting. `src/server/git.ts`
 picks the target machine and reaches it. `src/host/host.ts` runs on every bb host
 daemon and does the repo work there: git reads, skill discovery, `~` expansion, and
 tasks. `src/shared/` holds the domain values and the host contract.
@@ -172,5 +172,5 @@ The build and verify scripts call the bb CLI directly (`bb plugin build .`), so 
 bb 0.44 checkout must be on PATH. Run the query and UI checklist against the dev
 instance after the plugin is installed and running.
 
-BB supplies the read-only Pierre diff runtime. Markdown files reuse the Docs rich editor, including its source toggle. Other files use
-CodeMirror, the same source editor used by Docs. No separate editor worker assets are required.
+BB supplies the read-only Pierre diff runtime. All files, including Markdown, use
+the CodeMirror source editor. No separate editor worker assets are required.

@@ -16,21 +16,31 @@ import {
   UrlLink,
   definePluginApp,
   experimental_Icon as Icon,
+  experimental_InfoList as InfoList,
+  experimental_InfoListRow as InfoListRow,
+  experimental_InfoSection as InfoSection,
+  experimental_THREAD_INFO_SECTION_GROUPS,
   useBbContext,
   useBbNavigate,
   useRealtime,
   useRealtimeConnectionState,
 } from "@get-bb/plugin-sdk/app";
-import type { PluginThreadHeaderActionProps } from "@get-bb/plugin-sdk/app";
-import { PluginQueryBoundary, pluginQueryClient } from "@bb-kit/core/rpc/query";
+import type {
+  ExperimentalThreadInfoProps,
+  PluginThreadHeaderActionProps,
+} from "@get-bb/plugin-sdk/app";
+import { QueryClientProvider } from "@tanstack/react-query";
+import { queryClient } from "./query.ts";
 import {
   PANEL_ACTION_ID,
   WORKSPACE_CHANGED_CHANNEL,
   workspaceChangedSchema,
 } from "../shared/panel.ts";
-import type { WorkspaceChanged } from "../shared/panel.ts";
+import type { TurnEnded } from "../shared/panel.ts";
 import type {
   ActionRisk,
+  Checkout,
+  CheckoutSelection,
   PatchSource,
   Repository,
   Stack,
@@ -43,19 +53,25 @@ import { cn } from "./lib/utils.ts";
 import { Notice, WorkspaceSkeleton, errorText } from "./notice.tsx";
 import {
   Confirm,
+  changedDuringWrite,
+  ON_DISK,
   pullRiskPrompt,
   refreshWorkspace,
   useButAction,
   useFocusAfter,
   writeBlocked,
 } from "./branch-actions.tsx";
-import type { WriteTarget } from "./branch-actions.tsx";
+import type { WorkspaceTarget, WriteTarget } from "./branch-actions.tsx";
 import { AskAgentButton, useAskAgent } from "./ask-agent.tsx";
 import {
   BoardProvider,
   StatusLine,
   sameScope,
+  sameObservation,
+  workspaceScopeKey,
   useTransientStatus,
+  useBoardWorkspace,
+  useNativeAgentPrompts,
   useWriteBusy,
   writeScope,
 } from "./board-context.tsx";
@@ -66,9 +82,11 @@ import { FileCards } from "./file-cards.tsx";
 import { GitButlerMark } from "./gitbutler-mark.tsx";
 import { OperationHistory } from "./history-screen.tsx";
 import { OtherMachines } from "./other-machines.tsx";
+import { CheckoutChatActions } from "./checkout-chat.tsx";
+import { CheckoutLabel, MachineColorProvider } from "./checkout-label.tsx";
 import { ParkedBranches } from "./parked-branches.tsx";
-import { REFRESH_INTERVAL_MS } from "./query-client.ts";
-import { rpc } from "./rpc.ts";
+import { SAFETY_POLL_MS } from "./query-client.ts";
+import { useRpcQuery, rpcQueryKey } from "./rpc.ts";
 import { readStored, storedAnswer } from "./stored-queries.ts";
 import { relativeTime, shortId, subject } from "./format.ts";
 import { When } from "./when.tsx";
@@ -97,7 +115,7 @@ const SHELL = "flex h-full min-w-0 flex-col overflow-hidden bg-background text-f
 const GUTTER = "[scrollbar-gutter:stable_both-edges]";
 // Hidden overflow is what lets a header that never scrolls reserve the same
 // gutters, so its text starts where the rows below it do.
-const HEADER = `flex shrink-0 items-center gap-2 overflow-hidden border-b border-border bg-card px-2.5 py-1.5 ${GUTTER}`;
+const HEADER = `flex shrink-0 items-center gap-2 overflow-hidden border-b border-border bg-card px-3 py-2.5 ${GUTTER}`;
 /** What the detail screen is showing, and the file it opened on. */
 type Selection =
   | { kind: "commit"; commit: CommitRef; path: string }
@@ -198,7 +216,7 @@ function ScrollArea({ children }: { children: ReactNode }) {
         ref={ref}
         data-scroll-area
         className={cn(
-          "min-h-0 flex-1 overflow-auto px-2.5 pb-6 pt-[calc(--spacing(2.5)+var(--gutter,0px))]",
+          "min-h-0 flex-1 overflow-auto px-3 pb-8 pt-[calc(--spacing(3)+var(--gutter,0px))]",
           GUTTER,
         )}
       >
@@ -362,7 +380,7 @@ function RepositoryPicker({
 }) {
   return (
     <select
-      className="min-w-0 flex-1 cursor-pointer truncate rounded-md border border-border bg-background px-1 py-0.5 text-xs text-foreground"
+      className="h-7 min-w-0 flex-1 cursor-pointer truncate rounded-md border border-border bg-background px-2 text-xs text-foreground"
       value={value ?? repositories[0]?.key ?? ""}
       onChange={(event) => onChange(event.target.value)}
       aria-label="Repository"
@@ -386,22 +404,38 @@ function commitName(commit: CommitRef): string {
  * History edits the reader can ask for. The panel never rewrites history, so
  * each one quotes the commit to the agent, which runs the `but` command.
  */
-const COMMIT_ASKS: readonly { label: string; text: (name: string) => string }[] = [
-  { label: "Reword", text: (name) => `Reword commit ${name} with \`but reword\`.` },
+const COMMIT_ASKS: readonly {
+  label: string;
+  native: "reword" | "squash" | "move" | "uncommit";
+  text: (name: string) => string;
+}[] = [
+  {
+    label: "Reword",
+    native: "reword",
+    text: (name) => `Reword commit ${name} with \`but reword\`.`,
+  },
   {
     label: "Squash into parent",
+    native: "squash",
     text: (name) => `Squash commit ${name} into its parent with \`but squash\`.`,
   },
   {
     label: "Move to another branch",
+    native: "move",
     text: (name) => `Move commit ${name} to another branch with \`but move\`.`,
   },
-  { label: "Uncommit", text: (name) => `Uncommit ${name} with \`but uncommit\`.` },
+  {
+    label: "Uncommit",
+    native: "uncommit",
+    text: (name) => `Uncommit ${name} with \`but uncommit\`.`,
+  },
 ];
 
 /** The history edits for a commit in the workspace, each one a quote to the agent. */
 function CommitAsks({ commit }: { commit: CommitRef }) {
   const ask = useAskAgent();
+  const native = useBoardWorkspace()?.checkoutIdentity?.kind === "git";
+  const prompts = useNativeAgentPrompts();
   // A commit on the target or a branch's remote is not the workspace's to rewrite.
   if (!ask || commit.where) return null;
   const name = commitName(commit);
@@ -417,7 +451,13 @@ function CommitAsks({ commit }: { commit: CommitRef }) {
           variant="outline"
           size="sm"
           className="h-6 px-2 text-xs font-normal"
-          onClick={() => ask(preset.text(name))}
+          onClick={() =>
+            ask(
+              native && prompts
+                ? `${prompts[preset.native]}\n\nCommit: ${commit.commitId}\nSubject: ${JSON.stringify(subject(commit.message))}`
+                : preset.text(name),
+            )
+          }
         >
           {preset.label}
         </Button>
@@ -497,16 +537,20 @@ function CommitDetail({
 function DetailContent({
   threadId,
   repositoryKey,
+  checkout,
   workspace,
   selection,
 }: {
   threadId: string;
   repositoryKey: string | undefined;
+  checkout?: CheckoutSelection | undefined;
   workspace: Workspace | undefined;
   selection: Selection;
 }) {
   if (selection.kind === "history")
-    return <OperationHistory target={{ threadId, repositoryKey }} />;
+    return (
+      <OperationHistory target={{ threadId, repositoryKey, ...(checkout ? { checkout } : {}) }} />
+    );
   if (selection.kind === "commit") {
     return (
       <CommitDetail
@@ -540,12 +584,14 @@ function DetailContent({
 function DetailScreen({
   threadId,
   repositoryKey,
+  checkout,
   workspace,
   selection,
   onBack,
 }: {
   threadId: string;
   repositoryKey: string | undefined;
+  checkout?: CheckoutSelection | undefined;
   workspace: Workspace | undefined;
   selection: Selection;
   onBack: () => void;
@@ -565,7 +611,7 @@ function DetailScreen({
         <Button
           variant="ghost"
           size="sm"
-          className="h-6 gap-1 px-1.5 text-xs font-normal text-muted-foreground"
+          className="h-7 gap-1.5 px-2 text-xs font-normal text-muted-foreground"
           aria-label="Back to workspace"
           aria-keyshortcuts="Escape"
           // The workspace under this screen goes inert and drops the focus,
@@ -582,11 +628,21 @@ function DetailScreen({
             Esc
           </kbd>
         </Button>
+        {checkout ? (
+          <span
+            className="min-w-0 flex-1 truncate text-[11px] text-muted-foreground"
+            title={checkout.path}
+            translate="no"
+          >
+            {checkout.path}
+          </span>
+        ) : null}
       </header>
       <ScrollArea>
         <DetailContent
           threadId={threadId}
           repositoryKey={repositoryKey}
+          checkout={checkout}
           workspace={workspace}
           selection={selection}
         />
@@ -598,6 +654,8 @@ function DetailScreen({
 function WorkspaceBody({
   threadId,
   repositoryKey,
+  checkout,
+  onOpenCheckout,
   data,
   turnLeftWork,
   onOpenFile,
@@ -606,6 +664,8 @@ function WorkspaceBody({
 }: {
   threadId: string;
   repositoryKey: string | undefined;
+  checkout?: CheckoutSelection | undefined;
+  onOpenCheckout: (checkout: Checkout) => void;
   data: Workspace;
   /** An agent's turn ended since the uncommitted files were last cleared. */
   turnLeftWork: boolean;
@@ -614,13 +674,20 @@ function WorkspaceBody({
   onOpenAssigned: (stack: Stack, path: string) => void;
   onRetry: () => void;
 }) {
-  const target = { threadId, repositoryKey };
+  const target = { threadId, repositoryKey, ...(checkout ? { checkout } : {}) };
+  const native = data.checkoutIdentity?.kind === "git";
   if (data.state !== "ready") {
     // Another machine's branches are worth seeing even where GitButler is not set up.
     return (
       <div className="flex flex-col gap-4">
         <UnavailableWorkspace workspace={data} onRetry={onRetry} />
-        <OtherMachines target={target} environmentId={data.environmentId} />
+        {!checkout ? (
+          <OtherMachines
+            target={target}
+            environmentId={data.environmentId}
+            onOpen={onOpenCheckout}
+          />
+        ) : null}
       </div>
     );
   }
@@ -634,23 +701,39 @@ function WorkspaceBody({
           onOpenFile={onOpenFile}
           attention={turnLeftWork}
         />
-        {data.stacks.map((stack, index) => (
-          <StackLane
-            key={keys[index]}
-            target={target}
-            stack={stack}
-            behind={data.upstream?.behind ?? 0}
-            onOpenFile={(path) => onOpenAssigned(stack, path)}
-          />
-        ))}
+        {data.stacks.length > 0 ? (
+          <section className="space-y-2" aria-label="Branches">
+            <div className="flex flex-col gap-3">
+              {data.stacks.map((stack, index) => (
+                <StackLane
+                  key={keys[index]}
+                  target={target}
+                  stack={stack}
+                  behind={data.upstream?.behind ?? 0}
+                  onOpenFile={(path) => onOpenAssigned(stack, path)}
+                />
+              ))}
+            </div>
+          </section>
+        ) : null}
         {data.stacks.length === 0 ? (
           <Notice
             icon="GitBranch"
-            title="No applied branches"
-            detail="Apply a branch in GitButler, or ask the agent to start one. Applied branches show up here as stacks, with their commits."
+            title={native ? "No checked-out branch" : "No applied branches"}
+            detail={
+              native
+                ? "This checkout has a detached HEAD. Ask the agent to create or check out a branch."
+                : "Apply a branch in GitButler, or ask the agent to start one. Applied branches show up here as stacks, with their commits."
+            }
           />
         ) : null}
-        <OtherMachines target={target} environmentId={data.environmentId} />
+        {!checkout ? (
+          <OtherMachines
+            target={target}
+            environmentId={data.environmentId}
+            onOpen={onOpenCheckout}
+          />
+        ) : null}
         <ParkedBranches target={target} />
         {data.base ? (
           <BaseCard
@@ -672,6 +755,11 @@ function WorkspaceBody({
  * conflicts, and says what happened in the status line.
  */
 function useWorkspacePull(target: WriteTarget, behind: number, announce: (text: string) => void) {
+  const aim = writeScope(target, target.workspace ?? null);
+  const currentAim = useRef(aim);
+  useLayoutEffect(() => {
+    currentAim.current = aim;
+  }, [aim]);
   // The question or the refusal, tagged with the workspace it is about, so it
   // shows only there, and is still there when the reader comes back to it.
   // Not once the thread has moved to another environment: "Pull anyway"
@@ -687,10 +775,15 @@ function useWorkspacePull(target: WriteTarget, behind: number, announce: (text: 
     if (error) setOutcome({ scope, question: null, error });
     else if (result?.status === "confirm")
       setOutcome({ scope, question: result.risk, error: null });
-    else if (result) announce(result.status === "upToDate" ? "Already up to date." : "Pulled");
+    else if (result && sameScope(scope, currentAim.current))
+      announce(result.status === "upToDate" ? "Already up to date." : "Pulled");
   });
-  const aim = writeScope(target, target.workspace ?? null);
-  const shown = outcome && sameScope(outcome.scope, aim) ? outcome : null;
+  const shown =
+    outcome &&
+    sameScope(outcome.scope, aim) &&
+    sameObservation(outcome.scope.observed, aim.observed)
+      ? outcome
+      : null;
   const start = (accepted: ActionRisk | null) => {
     setOutcome(null);
     action.run({ kind: "updateWorkspace", accepted });
@@ -735,7 +828,7 @@ const PullButton = forwardRef<
         ref={ref}
         variant="outline"
         size="sm"
-        className={cn("h-6 gap-1 px-2 text-xs font-normal", !shown && "invisible")}
+        className={cn("h-7 gap-1.5 px-2.5 text-xs font-normal", !shown && "invisible")}
         aria-label="Pull the target branch into the workspace"
         aria-hidden={shown ? undefined : true}
         tabIndex={shown ? undefined : -1}
@@ -744,7 +837,7 @@ const PullButton = forwardRef<
       >
         <Icon
           name={pull.pending ? "Spinner" : "ArrowDown"}
-          className={cn("size-3", pull.pending && "animate-spin")}
+          className={cn("size-3.5", pull.pending && "animate-spin motion-reduce:animate-none")}
           aria-hidden
         />
         Pull
@@ -765,11 +858,13 @@ function WorkspacePullStatus({
   pull,
   pullButton,
   blocked,
+  native,
 }: {
   pull: ReturnType<typeof useWorkspacePull>;
   /** Where the focus goes back to when the reader backs out. */
   pullButton: RefObject<HTMLButtonElement | null>;
   blocked: string | null;
+  native: boolean;
 }) {
   const onCancel = () => {
     pull.cancel();
@@ -781,7 +876,7 @@ function WorkspacePullStatus({
       {pull.question ? (
         <div className={row}>
           <Confirm
-            prompt={pullRiskPrompt(pull.question)}
+            prompt={pullRiskPrompt(pull.question, undefined, native)}
             label="Pull anyway"
             pending={pull.pending}
             blocked={blocked}
@@ -892,6 +987,7 @@ function useShownWorkspace(
   workspace: UseQueryResult<Workspace, Error>,
   threadId: string,
   repositoryKey: string | undefined,
+  checkout: CheckoutSelection | undefined,
 ): ShownWorkspace {
   const latest = workspace.data;
   const read = workspace.isFetchedAfterMount && !workspace.isRefetchError;
@@ -899,8 +995,11 @@ function useShownWorkspace(
   const failed = latest?.state === "error" || (latest === undefined && workspace.isError);
   const fromStorage = failed && kept === null;
   const stored = useMemo(
-    () => (fromStorage ? readStored("workspace", { threadId, repositoryKey }) : undefined),
-    [fromStorage, threadId, repositoryKey],
+    () =>
+      fromStorage
+        ? readStored("workspace", { threadId, repositoryKey, ...(checkout ? { checkout } : {}) })
+        : undefined,
+    [fromStorage, threadId, repositoryKey, checkout],
   );
   const reason = latest?.state === "error" ? (latest.reason ?? "") : errorText(workspace.error);
   const keptLive = kept !== null && kept.data === latest && kept.live;
@@ -922,21 +1021,36 @@ function checkingFirst(workspace: UseQueryResult<Workspace, Error>): boolean {
 }
 
 /**
- * Reads the board again when an agent's turn ends on this environment, which
- * is how a subthread's commits reach its parent's panel, then calls
- * `onTurnEnded` with the signal once the new board is in. Signals sent while
- * the connection was down are lost, so a reconnect reads it again too.
+ * Reads the board again when it may have changed, instead of polling: when
+ * an agent's turn ends on this environment, which is how a subthread's
+ * commits reach its parent's panel, and when the host sees this checkout's
+ * repository change on disk. `onTurnEnded` hears a turn's end once the new
+ * board is in. Signals sent while the connection was down are lost, so a
+ * reconnect reads it again too.
  */
 function useWorkspaceSignals(
-  threadId: string,
-  environmentId: string | null | undefined,
-  onTurnEnded: (signal: WorkspaceChanged) => void,
+  target: WorkspaceTarget,
+  board: Workspace | undefined,
+  onTurnEnded: (signal: TurnEnded) => void,
 ): void {
+  const environmentId = board?.environmentId;
+  const hostId = target.checkout?.hostId ?? board?.hostId;
+  const path = board?.checkoutIdentity?.path;
   useRealtime(WORKSPACE_CHANGED_CHANNEL, (payload) => {
-    const signal = workspaceChangedSchema.safeParse(payload);
-    if (signal.success && environmentId && signal.data.environmentId === environmentId) {
-      void refreshWorkspace(threadId).then(() => onTurnEnded(signal.data));
+    const parsed = workspaceChangedSchema.safeParse(payload);
+    if (!parsed.success) return;
+    const signal = parsed.data;
+    if ("environmentId" in signal) {
+      if (environmentId && signal.environmentId === environmentId) {
+        changedDuringWrite(target);
+        void refreshWorkspace(target).then(() => onTurnEnded(signal));
+      }
+      return;
     }
+    if (signal.hostId !== hostId || !path || !signal.checkouts.includes(path)) return;
+    // A write of this panel's hands back its board, and reads it again after if this came first.
+    if (changedDuringWrite(target)) return;
+    void refreshWorkspace(target, ON_DISK);
   });
   const connection = useRealtimeConnectionState();
   const previous = useRef(connection);
@@ -944,8 +1058,8 @@ function useWorkspaceSignals(
     const was = previous.current;
     previous.current = connection;
     // The first connection comes from "connecting", which is not a reconnect.
-    if (was === "reconnecting" && connection === "connected") void refreshWorkspace(threadId);
-  }, [connection, threadId]);
+    if (was === "reconnecting" && connection === "connected") void refreshWorkspace(target);
+  }, [connection, target]);
 }
 
 /**
@@ -956,13 +1070,13 @@ function useWorkspaceSignals(
  * have touched nothing here, and the files may be the reader's own.
  */
 function useTurnLeftWork(
-  threadId: string,
+  target: WorkspaceTarget,
   repositoryKey: string | undefined,
   data: Workspace | undefined,
 ): boolean {
   const [flagged, setFlagged] = useState<{ repositoryKey: string | undefined } | null>(null);
-  useWorkspaceSignals(threadId, data?.environmentId, (signal) => {
-    if (signal.threadId === threadId || signal.parentThreadId === threadId) {
+  useWorkspaceSignals(target, data, (signal) => {
+    if (signal.threadId === target.threadId || signal.parentThreadId === target.threadId) {
       setFlagged({ repositoryKey });
     }
   });
@@ -982,6 +1096,7 @@ function behindTitle(upstream: Upstream): string {
 
 function WorkspaceHeader({
   choices,
+  isolated,
   repositoryKey,
   onChoose,
   data,
@@ -993,6 +1108,7 @@ function WorkspaceHeader({
   onHistory,
 }: {
   choices: readonly Repository[] | undefined;
+  isolated: boolean;
   repositoryKey: string | undefined;
   onChoose: (key: string) => void;
   data: Workspace | undefined;
@@ -1007,53 +1123,64 @@ function WorkspaceHeader({
   const ready = data?.state === "ready";
   const upstream = data?.upstream ?? null;
   return (
-    <header className={HEADER}>
-      {choices && choices.length > 1 ? (
-        <RepositoryPicker repositories={choices} value={repositoryKey} onChange={onChoose} />
-      ) : (
-        <span className="min-w-0 flex-1 truncate font-semibold" title={data?.repoName || undefined}>
-          {data?.repoName || "GitButler"}
-        </span>
-      )}
-      {upstream && upstream.behind > 0 ? (
-        <Pill tone="text-warning-text" title={behindTitle(upstream)}>
-          {`${upstream.behind} behind`}
-        </Pill>
-      ) : null}
-      <PullButton ref={pullButton} pull={pull} shown={ready} blocked={pullBlocked} />
-      {/* Kept in place unseen like Pull, for the same reason. */}
-      <Button
-        variant="ghost"
-        size="icon"
-        className={cn("size-6 text-muted-foreground", !ready && "invisible")}
-        aria-label="Operation history"
-        aria-hidden={ready ? undefined : true}
-        tabIndex={ready ? undefined : -1}
-        disabled={!ready}
-        onClick={onHistory}
-      >
-        <Icon name="Clock" className="size-3.5" aria-hidden />
-      </Button>
-      <Button
-        variant="ghost"
-        size="icon"
-        className="size-6 text-muted-foreground"
-        onClick={onRefresh}
-        aria-label="Refresh"
-        aria-busy={syncing}
-        data-board-refresh
-      >
-        {/*
-         * The spinner tracks the click and the first check, not
-         * `isFetching`: the panel polls every ten seconds, so tying it to
-         * the query made the icon blink six times a minute on its own.
-         */}
-        <Icon
-          name={syncing ? "Spinner" : "RotateCcw"}
-          className={cn("size-3.5", syncing && "animate-spin")}
-          aria-hidden
-        />
-      </Button>
+    <header className={cn(HEADER, "flex-wrap gap-y-2")}>
+      <div className="flex min-w-0 flex-[1_1_8rem] items-center gap-2">
+        <GitButlerMark className="size-4 shrink-0 text-muted-foreground" />
+        {!isolated && choices && choices.length > 1 ? (
+          <RepositoryPicker repositories={choices} value={repositoryKey} onChange={onChoose} />
+        ) : (
+          <span
+            className="min-w-0 flex-1 truncate text-sm font-semibold"
+            title={data?.repoName || undefined}
+          >
+            {data?.repoName || "GitButler"}
+          </span>
+        )}
+        {upstream && upstream.behind > 0 ? (
+          <Pill tone="text-warning-text" title={behindTitle(upstream)}>
+            {`${upstream.behind} behind`}
+          </Pill>
+        ) : null}
+      </div>
+      <div className="ms-auto flex shrink-0 items-center gap-1">
+        <PullButton ref={pullButton} pull={pull} shown={ready} blocked={pullBlocked} />
+        {/* Kept in place unseen like Pull, for the same reason. */}
+        <Button
+          variant="ghost"
+          size="icon"
+          className={cn(
+            "size-7 text-muted-foreground hover:text-foreground",
+            !ready && "invisible",
+          )}
+          aria-label="Operation history"
+          aria-hidden={ready ? undefined : true}
+          tabIndex={ready ? undefined : -1}
+          disabled={!ready}
+          onClick={onHistory}
+        >
+          <Icon name="Clock" className="size-3.5" aria-hidden />
+        </Button>
+        <Button
+          variant="ghost"
+          size="icon"
+          className="size-7 text-muted-foreground hover:text-foreground"
+          onClick={onRefresh}
+          aria-label="Refresh"
+          aria-busy={syncing}
+          data-board-refresh
+        >
+          {/*
+           * The spinner tracks the click and the first check, not
+           * `isFetching`: the panel polls every ten seconds, so tying it to
+           * the query made the icon blink six times a minute on its own.
+           */}
+          <Icon
+            name={syncing ? "Spinner" : "RotateCcw"}
+            className={cn("size-3.5", syncing && "animate-spin motion-reduce:animate-none")}
+            aria-hidden
+          />
+        </Button>
+      </div>
     </header>
   );
 }
@@ -1067,16 +1194,76 @@ function useBoardTarget(
   threadId: string,
   repositoryKey: string | undefined,
   data: Workspace | undefined,
+  checkout: CheckoutSelection | undefined,
 ) {
   const environmentId = data?.environmentId ?? null;
   const resolvedKey = data?.repositoryKey ?? null;
+  const checkoutIdentity = data?.checkoutIdentity;
   return useMemo(() => {
-    const identity = environmentId ? { environmentId, repositoryKey: resolvedKey } : null;
-    return { identity, target: { threadId, repositoryKey, workspace: identity } };
-  }, [environmentId, resolvedKey, threadId, repositoryKey]);
+    const identity = environmentId
+      ? {
+          environmentId,
+          repositoryKey: resolvedKey,
+          ...(checkout ? { checkout } : {}),
+          ...(checkoutIdentity ? { checkoutIdentity } : {}),
+        }
+      : null;
+    return {
+      identity,
+      target: { threadId, repositoryKey, ...(checkout ? { checkout } : {}), workspace: identity },
+    };
+  }, [environmentId, resolvedKey, threadId, repositoryKey, checkout, checkoutIdentity]);
 }
 
-function WorkspacePanel({ threadId }: { threadId: string }) {
+function CheckoutLocation({
+  selected,
+  target,
+  environmentId,
+  onMainCheckout,
+}: {
+  selected: Checkout | null;
+  target: WorkspaceTarget;
+  environmentId: string | null | undefined;
+  onMainCheckout: () => void;
+}) {
+  if (!selected) return null;
+  return (
+    <div className="shrink-0 space-y-2.5 border-b border-border bg-card px-3 py-2.5">
+      <div className="flex min-w-0 items-center gap-2">
+        <Icon name="FolderOpen" className="size-4 shrink-0 text-muted-foreground" aria-hidden />
+        <CheckoutLabel path={selected.path} machine={selected.machine} hostId={selected.hostId} />
+      </div>
+      <CheckoutChatActions
+        target={{ ...target, checkout: { hostId: selected.hostId, path: selected.path } }}
+        environmentId={environmentId ?? null}
+      >
+        <Button
+          variant="ghost"
+          size="sm"
+          className="mr-auto h-7 gap-1 px-1.5 text-xs font-normal text-muted-foreground"
+          onClick={onMainCheckout}
+        >
+          <Icon name="ChevronLeft" className="size-3" aria-hidden />
+          Back to main checkout
+        </Button>
+      </CheckoutChatActions>
+    </div>
+  );
+}
+
+function WorkspaceBoard({
+  threadId,
+  selected,
+  checkout,
+  onOpenCheckout,
+  onMainCheckout,
+}: {
+  threadId: string;
+  selected: Checkout | null;
+  checkout: CheckoutSelection | undefined;
+  onOpenCheckout: (checkout: Checkout) => void;
+  onMainCheckout: () => void;
+}) {
   const [repositoryKey, setRepositoryKey] = useState<string | undefined>(
     () => readRepository(threadId) ?? undefined,
   );
@@ -1090,18 +1277,32 @@ function WorkspacePanel({ threadId }: { threadId: string }) {
   const status = useTransientStatus();
   useMinuteTick();
 
-  const repositories = rpc.repositories.useQuery(
+  const repositories = useRpcQuery(
+    "repositories",
     { threadId },
     { ...storedAnswer("repositories", { threadId }), staleTime: 60_000 },
   );
-  const workspace = rpc.workspace.useQuery(
-    { threadId, repositoryKey },
-    {
-      ...storedAnswer("workspace", { threadId, repositoryKey }),
-      refetchInterval: REFRESH_INTERVAL_MS,
-      refetchOnWindowFocus: true,
-    },
+  const readTarget = useMemo(
+    () => ({ threadId, repositoryKey, checkout }),
+    [threadId, repositoryKey, checkout],
   );
+  const workspace = useRpcQuery("workspace", readTarget, {
+    ...storedAnswer("workspace", readTarget),
+    refetchInterval: SAFETY_POLL_MS,
+    refetchOnWindowFocus: true,
+  });
+  const { data, stale, live } = useShownWorkspace(workspace, threadId, repositoryKey, checkout);
+  const turnLeftWork = useTurnLeftWork(readTarget, repositoryKey, data);
+  const { identity, target } = useBoardTarget(threadId, repositoryKey, data, checkout);
+  const scope = writeScope(target, identity);
+  const [navigationScope, setNavigationScope] = useState(scope);
+  // Reset before the new board renders its children: an old selection must
+  // never read its diff from the thread's new workspace, even for one render.
+  if (!sameScope(navigationScope, scope)) {
+    setNavigationScope(scope);
+    setSelection(null);
+    setExpandedCommit(null);
+  }
 
   const chooseRepository = useCallback(
     (key: string | undefined) => {
@@ -1136,11 +1337,12 @@ function WorkspacePanel({ threadId }: { threadId: string }) {
     () => ({
       threadId,
       repositoryKey,
+      checkout,
       expanded: expandedCommit,
       onToggle: (key) => setExpandedCommit((current) => (current === key ? null : key)),
       onOpenFile: (commit, path) => open({ kind: "commit", commit, path }),
     }),
-    [expandedCommit, open, repositoryKey, threadId],
+    [expandedCommit, open, repositoryKey, threadId, checkout],
   );
 
   const openUncommittedFile = useCallback(
@@ -1173,9 +1375,6 @@ function WorkspacePanel({ threadId }: { threadId: string }) {
     (opener.isConnected ? opener : board.current)?.focus();
   }, [selection]);
 
-  const { data, stale, live } = useShownWorkspace(workspace, threadId, repositoryKey);
-  const turnLeftWork = useTurnLeftWork(threadId, repositoryKey, data);
-  const { identity, target } = useBoardTarget(threadId, repositoryKey, data);
   const pull = useWorkspacePull(target, data?.upstream?.behind ?? 0, status.announce);
   const pullButton = usePullFocus(pull);
   const busy = useWriteBusy(target);
@@ -1187,8 +1386,8 @@ function WorkspacePanel({ threadId }: { threadId: string }) {
     void repositories.refetch();
     // Not part of refreshWorkspace, which every turn's end runs: no turn here
     // changes another machine, and the read reaches all of them.
-    void pluginQueryClient.invalidateQueries({ queryKey: rpc.otherMachines.queryKey() });
-    void refreshWorkspace(threadId).finally(() => setRefreshing(false));
+    void queryClient.invalidateQueries({ queryKey: rpcQueryKey("otherMachines") });
+    void refreshWorkspace(readTarget).finally(() => setRefreshing(false));
   };
   const syncing = refreshing || checkingFirst(workspace);
 
@@ -1198,7 +1397,13 @@ function WorkspacePanel({ threadId }: { threadId: string }) {
    * reader needed it and left the failure with no way out of itself.
    */
   return (
-    <BoardProvider live={live} workspace={identity} root={board} status={status}>
+    <BoardProvider
+      live={live}
+      workspace={identity}
+      root={board}
+      status={status}
+      nativeAgentPrompts={data?.nativeAgentPrompts}
+    >
       <div className="relative h-full">
         <div
           ref={board}
@@ -1206,8 +1411,15 @@ function WorkspacePanel({ threadId }: { threadId: string }) {
           tabIndex={-1}
           inert={selection !== null}
         >
+          <CheckoutLocation
+            selected={selected}
+            target={readTarget}
+            environmentId={data?.environmentId}
+            onMainCheckout={onMainCheckout}
+          />
           <WorkspaceHeader
             choices={repositories.data?.repositories}
+            isolated={selected !== null}
             repositoryKey={repositoryKey}
             onChoose={chooseRepository}
             data={data}
@@ -1220,7 +1432,12 @@ function WorkspacePanel({ threadId }: { threadId: string }) {
             onRefresh={refresh}
             onHistory={() => open({ kind: "history" })}
           />
-          <WorkspacePullStatus pull={pull} pullButton={pullButton} blocked={pullBlocked} />
+          <WorkspacePullStatus
+            pull={pull}
+            pullButton={pullButton}
+            blocked={pullBlocked}
+            native={data?.checkoutIdentity?.kind === "git"}
+          />
           <StaleNote reason={stale} onRetry={refresh} />
           <ScrollArea>
             {data ? (
@@ -1232,9 +1449,11 @@ function WorkspacePanel({ threadId }: { threadId: string }) {
                  * branch of the next one.
                  */}
                 <WorkspaceBody
-                  key={`${data.environmentId ?? ""}\n${data.repositoryKey ?? repositoryKey ?? ""}`}
+                  key={workspaceScopeKey(scope)}
                   threadId={threadId}
                   repositoryKey={repositoryKey}
+                  checkout={checkout}
+                  onOpenCheckout={onOpenCheckout}
                   data={data}
                   turnLeftWork={turnLeftWork}
                   onOpenFile={openUncommittedFile}
@@ -1275,6 +1494,7 @@ function WorkspacePanel({ threadId }: { threadId: string }) {
             <DetailScreen
               threadId={threadId}
               repositoryKey={repositoryKey}
+              checkout={checkout}
               workspace={data}
               selection={selection}
               onBack={back}
@@ -1283,6 +1503,25 @@ function WorkspacePanel({ threadId }: { threadId: string }) {
         ) : null}
       </div>
     </BoardProvider>
+  );
+}
+
+function WorkspacePanel({ threadId }: { threadId: string }) {
+  const [selected, setSelected] = useState<Checkout | null>(null);
+  const main = useCallback(() => setSelected(null), []);
+  const checkout = useMemo(
+    () => (selected ? { hostId: selected.hostId, path: selected.path } : undefined),
+    [selected],
+  );
+  return (
+    <WorkspaceBoard
+      key={selected ? `${selected.hostId}:${selected.path}` : "main"}
+      threadId={threadId}
+      selected={selected}
+      checkout={checkout}
+      onOpenCheckout={setSelected}
+      onMainCheckout={main}
+    />
   );
 }
 
@@ -1297,25 +1536,39 @@ function GitButlerApp({ threadId }: { threadId?: string }) {
     );
   }
   return (
-    <PluginQueryBoundary>
-      <WorkspacePanel key={resolved} threadId={resolved} />
-    </PluginQueryBoundary>
+    <QueryClientProvider client={queryClient}>
+      <MachineColorProvider>
+        <WorkspacePanel key={resolved} threadId={resolved} />
+      </MachineColorProvider>
+    </QueryClientProvider>
   );
 }
 
 /**
  * A button in the thread header that opens the GitButler tab, or focuses it
  * when it is already open. Draws nothing outside a GitButler workspace, so
- * threads in other repositories keep a clean header. It reads the same query
- * as the panel, so an open panel answers it from cache, and it follows the
- * panel's repository picker.
+ * threads in other repositories keep a clean header. It shares the panel's
+ * query, so an open panel answers it from cache, and it follows the panel's
+ * repository picker. Opening a thread reads nothing when the answer is
+ * stored or in memory: the panel reads the board when it opens.
  */
+/** How long the header trusts an answer that is not a GitButler board. */
+const NOT_READY_STALE_MS = 60_000;
+
 function HeaderButton({ threadId, isCompactViewport }: PluginThreadHeaderActionProps) {
   const navigate = useBbNavigate();
   const repositoryKey = useStoredRepository(threadId) ?? undefined;
-  const workspace = rpc.workspace.useQuery(
+  const workspace = useRpcQuery(
+    "workspace",
     { threadId, repositoryKey },
-    { ...storedAnswer("workspace", { threadId, repositoryKey }), staleTime: 60_000 },
+    {
+      ...storedAnswer("workspace", { threadId, repositoryKey }),
+      // A GitButler board is read once a session, not on every visit. Any
+      // other answer, such as an environment still being made, may change.
+      staleTime: (query) =>
+        query.state.data?.state === "ready" ? Number.POSITIVE_INFINITY : NOT_READY_STALE_MS,
+      gcTime: Number.POSITIVE_INFINITY,
+    },
   );
   const state = workspace.data?.state;
   // A failed read is often a passing one. A workspace that has read cleanly
@@ -1343,9 +1596,126 @@ function HeaderButton({ threadId, isCompactViewport }: PluginThreadHeaderActionP
 
 function HeaderAction(props: PluginThreadHeaderActionProps) {
   return (
-    <PluginQueryBoundary>
+    <QueryClientProvider client={queryClient}>
       <HeaderButton key={props.threadId} {...props} />
-    </PluginQueryBoundary>
+    </QueryClientProvider>
+  );
+}
+
+/**
+ * The board the Info tab lists branches from. It draws the answer the header
+ * or panel already holds, or the stored one, then reads it again, because the
+ * Info tab is opened to see what is there now. While it is open, a finished
+ * turn on the environment, a change on disk, or a reconnect reads it again, as
+ * they do for the panel. A read already in flight, such as the panel's, is
+ * joined rather than restarted. A failed read keeps the last board, marked
+ * stale, as the panel does, and signals match on that board's identity so the
+ * host coming back restores the section.
+ */
+function useInfoBoard(threadId: string): ShownWorkspace {
+  const repositoryKey = useStoredRepository(threadId) ?? undefined;
+  const input = useMemo(() => ({ threadId, repositoryKey }), [threadId, repositoryKey]);
+  const workspace = useRpcQuery("workspace", input, {
+    ...storedAnswer("workspace", input),
+    // Any other answer, such as no GitButler here, is trusted as long as the header trusts it.
+    staleTime: (query) => (query.state.data?.state === "ready" ? 0 : NOT_READY_STALE_MS),
+    gcTime: Number.POSITIVE_INFINITY,
+  });
+  const shown = useShownWorkspace(workspace, threadId, repositoryKey, undefined);
+  const board = shown.data;
+  const refresh = useCallback(
+    () =>
+      void queryClient.invalidateQueries(
+        { queryKey: rpcQueryKey("workspace", input), exact: true },
+        { cancelRefetch: false },
+      ),
+    [input],
+  );
+  useRealtime(WORKSPACE_CHANGED_CHANNEL, (payload) => {
+    const parsed = workspaceChangedSchema.safeParse(payload);
+    if (!parsed.success || board === undefined) return;
+    const signal = parsed.data;
+    const path = board.checkoutIdentity?.path;
+    const ours =
+      "environmentId" in signal
+        ? signal.environmentId === board.environmentId
+        : signal.hostId === board.hostId && path !== undefined && signal.checkouts.includes(path);
+    if (ours) refresh();
+  });
+  const connection = useRealtimeConnectionState();
+  const previous = useRef(connection);
+  useEffect(() => {
+    const was = previous.current;
+    previous.current = connection;
+    if (was === "reconnecting" && connection === "connected") refresh();
+  }, [connection, refresh]);
+  return shown;
+}
+
+/**
+ * The Info tab's GitButler branches: every branch applied in the thread's
+ * workspace, each stack's top branch first, with the review it has. bb's own
+ * Branch row reads `gitbutler/workspace` there, which names none of them.
+ * Selecting one opens the GitButler tab. Like bb's Git rows, it draws nothing
+ * without a usable checkout. Nor for an ordinary Git checkout, whose branch
+ * bb's row already names, or before a board is read.
+ */
+function BranchesInfo({ threadId }: ExperimentalThreadInfoProps) {
+  const navigate = useBbNavigate();
+  const { data: board, stale } = useInfoBoard(threadId);
+  if (board?.state !== "ready" || board.checkoutIdentity?.kind === "git") return null;
+  const branches = board.stacks.flatMap((stack) =>
+    stack.branches.map((branch, index) => ({
+      branch,
+      base: stack.branches[index + 1]?.name ?? null,
+    })),
+  );
+  if (branches.length === 0) return null;
+  const open = () => navigate.openThreadPanel({ actionId: PANEL_ACTION_ID });
+  return (
+    <InfoSection
+      label="GitButler branches"
+      count={branches.length}
+      {...(stale === null
+        ? {}
+        : {
+            accessory: (
+              <span
+                className="inline-flex"
+                title={stale ? `Couldn't refresh: ${stale}` : "Couldn't refresh"}
+              >
+                <Icon name="AlertTriangle" className="size-3 text-attention" aria-hidden />
+                <span className="sr-only">Couldn't refresh. Showing the last workspace.</span>
+              </span>
+            ),
+          })}
+    >
+      <InfoList
+        items={branches}
+        getKey={({ branch }) => branch.name}
+        renderItem={({ branch, base }) => (
+          <InfoListRow
+            leading={<Icon name="GitBranch" className="size-3" aria-hidden />}
+            name={branch.name}
+            title={branch.name}
+            {...(base ? { context: `on ${base}` } : {})}
+            {...(branch.reviewId
+              ? { trailing: <span className="text-muted-foreground">{branch.reviewId}</span> }
+              : {})}
+            onSelect={open}
+          />
+        )}
+      />
+    </InfoSection>
+  );
+}
+
+function BranchesInfoSection(props: ExperimentalThreadInfoProps) {
+  if (!props.environment) return null;
+  return (
+    <QueryClientProvider client={queryClient}>
+      <BranchesInfo key={props.threadId} {...props} />
+    </QueryClientProvider>
   );
 }
 
@@ -1355,11 +1725,20 @@ export default definePluginApp((app) => {
     title: "GitButler",
     component: HeaderAction,
   });
-  app.slots.threadPanelAction({
+  app.slots.experimental_tab({
+    context: { kind: "thread" },
+    availability: "action",
     id: PANEL_ACTION_ID,
     title: "GitButler",
     icon: "GitBranch",
     component: GitButlerApp,
     layout: "flush",
+  });
+  app.slots.experimental_threadInfoSection({
+    id: "branches",
+    group: experimental_THREAD_INFO_SECTION_GROUPS.changes,
+    // Before bb's Commits (10): the branches name what those commits are on.
+    order: 5,
+    component: BranchesInfoSection,
   });
 });

@@ -1,4 +1,6 @@
-import { createRPC } from "@bb-kit/core/rpc/query";
-import type plugin from "../server/server.ts";
+import { useRpc } from "@get-bb/plugin-sdk/app";
+import type { threadLimitRpcContract } from "../shared/rpc-contract.ts";
 
-export const rpc = createRPC<(typeof plugin)["rpc"]>();
+export function useThreadLimitRpc() {
+  return useRpc<typeof threadLimitRpcContract>();
+}

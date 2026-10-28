@@ -1,18 +1,22 @@
-import { defineQuery } from "@bb-kit/core/rpc";
+import type { GitButlerContext } from "../lib/context.ts";
 import { z } from "zod";
-import { repositoriesSchema } from "../../shared/schema.ts";
-import { hostClient, resolveTarget } from "../lib/target.ts";
+import { checkoutSelectionSchema, repositoriesSchema } from "../../shared/schema.ts";
+import { hostClient, repositoryTarget, resolveTarget } from "../lib/target.ts";
 
-export const repositories = defineQuery({
-  input: z.object({ threadId: z.string().min(1) }).strict(),
+export const repositoriesContract = {
+  input: z
+    .object({ threadId: z.string().min(1), checkout: checkoutSelectionSchema.optional() })
+    .strict(),
   output: repositoriesSchema,
-  async execute(ctx, { threadId }) {
-    const { target, reason } = await resolveTarget(ctx.bb, threadId);
-    if (!target) return { repositories: [], reason };
-    return hostClient(ctx.bb).call(
-      "repositories",
-      { environmentPath: target.environmentPath },
-      { hostId: target.hostId },
-    );
-  },
-});
+};
+
+export async function repositories(
+  ctx: GitButlerContext,
+  { threadId, checkout }: z.output<typeof repositoriesContract.input>,
+): Promise<z.input<typeof repositoriesContract.output>> {
+  const { target, reason } = await resolveTarget(ctx.bb, threadId, checkout, undefined);
+  if (!target) return { repositories: [], reason };
+  return hostClient(ctx.bb).call("repositories", repositoryTarget(target), {
+    hostId: target.hostId,
+  });
+}

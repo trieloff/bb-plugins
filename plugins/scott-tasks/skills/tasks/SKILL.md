@@ -21,9 +21,11 @@ For task dispatch and execution presets, read
 
    The detail includes the description, status, priority, labels, subtasks,
    comments, attachments, attached worker threads, and the GitHub pull
-   requests those threads produced (from environment metadata, with state
-   open/draft/merged/closed). Use
+   requests those threads produced (read from bb's GitHub PR Status plugin,
+   with state open/draft/merged/closed). Use
    `bb tasks show ABC-12 --json` when the result will drive commands or code.
+   In the JSON, top-level `attachments` holds the task's own files; each
+   comment lists its files in its own `attachments`.
 
    For project-wide discovery, `bb tasks list` returns at most 100 rows by
    default. Pass `--limit 1-500`; in JSON, continue with `nextCursor` via the

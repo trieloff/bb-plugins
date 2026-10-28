@@ -1,9 +1,17 @@
 import "./dom.ts";
 import { beforeEach, expect, test } from "bun:test";
-import { pluginQueryClient } from "@bb-kit/core/rpc/query";
+import { queryClient } from "../src/app/query.ts";
 import { inboxFor } from "../src/app/inbox.tsx";
 import type { Inbox, PrRef, PullRequest } from "../src/shared/schema.ts";
-import { agentActivity, assignedPr, checks, inbox, pullRequest } from "./app-fixtures.ts";
+import {
+  agentActivity,
+  assignedPr,
+  checks,
+  inbox,
+  localChanges,
+  pullRequest,
+} from "./app-fixtures.ts";
+import { inboxTabRegistration } from "./registrations.ts";
 
 const { fireEvent, waitFor, within } = await import("@testing-library/react");
 const { loadPluginApp, renderSlot } = await import("@get-bb/plugin-sdk/testing/app");
@@ -11,7 +19,7 @@ const { loadPluginApp, renderSlot } = await import("@get-bb/plugin-sdk/testing/a
 // The cache and the remembered inbox tab outlive the page on purpose.
 // Between tests they must not.
 beforeEach(() => {
-  pluginQueryClient.clear();
+  queryClient.clear();
   window.localStorage.clear();
 });
 
@@ -22,14 +30,23 @@ const baseRpc: Handlers = {
   inbox: () => inbox,
   pullRequest: () => pullRequest,
   checks: () => checks,
+  changedFiles: () => ({
+    ...localChanges,
+    headRefOid: pullRequest.headRefOid,
+    baseRefName: pullRequest.baseRefName,
+  }),
   agentActivity: () => agentActivity,
   reviewInstructions: () => ({ instructions: "" }),
   // Without the GitButler plugin, so the inbox has no Unpublished tab.
   localBranches: () => ({ available: false, reason: "No GitButler plugin." }),
 };
 
+function loadApp() {
+  return loadPluginApp(() => import("../src/app/app.tsx"));
+}
+
 async function registration() {
-  const app = await loadPluginApp(() => import("../src/app/app.tsx"));
+  const app = await loadApp();
   expect(app.navPanels).toHaveLength(1);
   return app.navPanels[0]!;
 }
@@ -40,9 +57,18 @@ async function page(subPath: string, rpc: Handlers = baseRpc) {
 
 /** The Inbox tab in the page's right panel, reading the same URL as the page. */
 async function inboxTab(subPath: string, rpc: Handlers = baseRpc) {
-  const tab = (await registration()).fixedTabs?.[0];
-  if (!tab) throw new Error("Code Review declares no Inbox tab");
-  return renderSlot(tab, { subPath }, { rpc: rpc as never });
+  return renderSlot(inboxTabRegistration(await loadApp()), { subPath }, { rpc: rpc as never });
+}
+
+/** Renders the Review destination's badge hook the way bb calls it: no component root of ours. */
+async function badge(rpc: Handlers = baseRpc) {
+  const useBadge = (await registration()).experimental_useBadge;
+  if (!useBadge) throw new Error("Review registers no navigation badge");
+  function Badge() {
+    const value = useBadge!();
+    return value === null ? null : <span>{`${value.count}|${value.label}`}</span>;
+  }
+  return renderSlot({ component: Badge }, {}, { rpc: rpc as never });
 }
 
 const PR_PATH = "acme/api/pull/42";
@@ -63,39 +89,63 @@ function selectTab(tab: HTMLElement) {
   fireEvent.mouseDown(tab, { button: 0 });
 }
 
-test("registers one Code Review page in the sidebar", async () => {
+test("registers one Review page with its Inbox tab, under the saved ids", async () => {
+  const app = await loadApp();
   const panel = await registration();
   expect(panel.id).toBe("code-review");
-  expect(panel.title).toBe("Code Review");
+  expect(panel.title).toBe("Review");
   expect(panel.path).toBe("code-review");
   expect(panel.icon).toBe("GitPullRequest");
-  expect(panel.fixedTabs?.map(({ panelId, id, title }) => ({ panelId, id, title }))).toEqual([
-    { panelId: "code-review", id: "inbox", title: "Inbox" },
+  expect(panel.fixedTabs).toBeUndefined();
+  // Saved panel layouts find the tab by panel id and tab id.
+  expect(
+    app.tabs.map(({ id, title, context, availability, layout }) => ({
+      id,
+      title,
+      context,
+      availability,
+      layout,
+    })),
+  ).toEqual([
+    {
+      id: "inbox",
+      title: "Inbox",
+      context: { kind: "nav-panel", panelId: "code-review" },
+      availability: "fixed",
+      layout: "flush",
+    },
   ]);
 });
 
-test("the sidebar counts pull requests still waiting for the viewer's review", async () => {
-  const panel = await registration();
-  const accessory = renderSlot(
-    { component: panel.experimental_sidebarAccessory! },
-    {},
-    { rpc: baseRpc as never },
-  );
+test("the navigation badge counts pull requests still waiting for the viewer's review", async () => {
+  const slot = await badge();
   // #42 and #7 wait on the viewer; #40 is reviewed already.
-  await waitFor(() => expect(accessory.container.textContent).toBe("2"));
-  accessory.lifecycle.unmount();
+  expect(await slot.findByText("2|2 pull requests waiting for your review")).toBeTruthy();
+  slot.lifecycle.unmount();
+  // The Inbox tab reads the badge's cached inbox instead of asking GitHub again.
+  const tab = await inboxTab("");
+  await tab.findByText("Rate-limit the login endpoint", {}, { timeout: 5000 });
+  expect(tab.rpcCalls.filter(({ method }) => method === "inbox")).toEqual([]);
+  tab.lifecycle.unmount();
 });
 
-test("the sidebar shows nothing when no review is waiting", async () => {
-  const panel = await registration();
-  const accessory = renderSlot(
-    { component: panel.experimental_sidebarAccessory! },
-    {},
-    { rpc: { ...baseRpc, inbox: () => ({ ...inbox, assigned: [], team: [] }) } as never },
-  );
-  await waitFor(() => expect(accessory.rpcCalls).toEqual([{ method: "inbox", input: null }]));
-  expect(accessory.container.textContent).toBe("");
-  accessory.lifecycle.unmount();
+test("the navigation badge is empty when no review is waiting", async () => {
+  const slot = await badge({ ...baseRpc, inbox: () => ({ ...inbox, assigned: [], team: [] }) });
+  await waitFor(() => expect(slot.rpcCalls).toEqual([{ method: "inbox", input: null }]));
+  expect(slot.container.textContent).toBe("");
+  slot.lifecycle.unmount();
+});
+
+test("the navigation badge is empty while GitHub is unreachable", async () => {
+  const slot = await badge({
+    ...baseRpc,
+    inbox: () => {
+      throw new Error("gh is not signed in");
+    },
+  });
+  await waitFor(() => expect(slot.rpcCalls.length).toBeGreaterThan(0));
+  expect(slot.container.textContent).toBe("");
+  slot.lifecycle.unmount();
 });
 
 test("lists what is assigned to the viewer, with a count on every tab", async () => {
@@ -103,8 +153,11 @@ test("lists what is assigned to the viewer, with a count on every tab", async ()
   await slot.findByText("Rate-limit the login endpoint");
 
   const tabs = slot.getAllByRole("tab").map((tab) => tab.textContent);
-  expect(tabs).toEqual(["Assigned to me2", "My team1", "Authored by me1"]);
-  const rows = slot.getAllByRole("button", { name: /^acme\// });
+  expect(tabs).toEqual(["Assigned to me3", "Authored by me1", "Unpublished"]);
+  // A row is announced title first, as it reads.
+  const rows = slot.getAllByRole("button", {
+    name: /^(Rate-limit the login endpoint|Log slow queries)/,
+  });
   expect(rows.map((row) => row.textContent)).toEqual([
     expect.stringContaining("Rate-limit the login endpoint"),
     expect.stringContaining("Log slow queries"),
@@ -146,10 +199,10 @@ test("another tab shows its own list, and the choice is remembered", async () =>
 });
 
 test("an empty tab says what would show up there", async () => {
-  const slot = await inboxTab("", { ...baseRpc, inbox: () => ({ ...inbox, team: [] }) });
+  const slot = await inboxTab("", { ...baseRpc, inbox: () => ({ ...inbox, authored: [] }) });
   await slot.findByText("Rate-limit the login endpoint");
-  selectTab(slot.getByRole("tab", { name: /My team/ }));
-  expect(await slot.findByText("No team review requests")).toBeTruthy();
+  selectTab(slot.getByRole("tab", { name: /Authored by me/ }));
+  expect(await slot.findByText("No open pull requests")).toBeTruthy();
   slot.lifecycle.unmount();
 });
 
@@ -185,12 +238,28 @@ test("with several accounts, each row names its account and the inbox narrows to
 
   await waitFor(() =>
     expect(slot.getAllByRole("tab").map((tab) => tab.textContent)).toEqual([
-      "Assigned to me0",
-      "My team1",
+      "Assigned to me1",
       "Authored by me0",
+      "Unpublished",
     ]),
   );
   expect(window.localStorage.getItem("bb-plugin-code-review:inbox-account")).toBe("scott-work");
+  slot.lifecycle.unmount();
+});
+
+test("the account menu says what waits on each account and which one gh uses", async () => {
+  const slot = await inboxTab("", twoAccounts);
+  fireEvent.click(await slot.findByRole("button", { name: "Accounts: all" }));
+  const active = await slot.findByRole("radio", { name: "scott" });
+  expect(active.getAttribute("aria-describedby")).toBeTruthy();
+  const describe = (radio: HTMLElement) =>
+    (radio.getAttribute("aria-describedby") ?? "")
+      .split(" ")
+      .map((id) => document.getElementById(id)?.textContent ?? "")
+      .join(" ")
+      .trim();
+  expect(describe(active)).toContain("Active gh account");
+  expect(describe(slot.getByRole("radio", { name: "scott-work" }))).toBe("1 waiting for review");
   slot.lifecycle.unmount();
 });
 
@@ -200,9 +269,9 @@ test("the account the reader chose last time is still chosen once the accounts l
 
   expect(await slot.findByRole("button", { name: "Accounts: scott-work" })).toBeTruthy();
   expect(slot.getAllByRole("tab").map((tab) => tab.textContent)).toEqual([
-    "Assigned to me0",
-    "My team1",
+    "Assigned to me1",
     "Authored by me0",
+    "Unpublished",
   ]);
   slot.lifecycle.unmount();
 });
@@ -251,7 +320,7 @@ test("a pull request opens as the account its URL names, and every read names it
 test("a link with no account opens as the account whose inbox lists it, else the active one", async () => {
   // Reading the inbox caches it; #7 is listed under scott-work.
   const tab = await inboxTab("", twoAccounts);
-  await tab.findByText("Rate-limit the login endpoint");
+  await tab.findByText("Rate-limit the login endpoint", {}, { timeout: 5000 });
   tab.lifecycle.unmount();
 
   const listed = await page("acme/web/pull/7", twoAccounts);
@@ -396,7 +465,8 @@ test("without a signed-in gh, the Inbox tab defers to the page and asks for no i
   await waitFor(() =>
     expect(tab.rpcCalls.map((call) => call.method)).toEqual(["status", "localBranches"]),
   );
-  expect(tab.queryByRole("region", { name: "Unpublished branches" })).toBeNull();
+  expect(tab.getByRole("region", { name: "Unpublished branches" })).toBeTruthy();
+  expect(await tab.findByText("No GitButler plugin.")).toBeTruthy();
   tab.lifecycle.unmount();
 });
 
@@ -411,7 +481,7 @@ test("without gh at all, the page links to its installer", async () => {
   slot.lifecycle.unmount();
 });
 
-test("a pull request opens on its summary, current in the Inbox tab", async () => {
+test("a pull request opens its description, checks, and diffs together, current in the Inbox tab", async () => {
   const slot = await page(PR_PATH);
   const tab = await inboxTab(PR_PATH);
   const heading = await slot.findByRole("heading", { level: 1 });
@@ -426,7 +496,8 @@ test("a pull request opens on its summary, current in the Inbox tab", async () =
   expect(slot.getByText("+120")).toBeTruthy();
   expect(slot.getByText("−30")).toBeTruthy();
   expect(slot.getByText("4 files")).toBeTruthy();
-  expect(slot.getByRole("tab", { name: "Summary", selected: true })).toBeTruthy();
+  expect(slot.queryByRole("tablist", { name: "View" })).toBeNull();
+  expect(await slot.findByRole("article", { name: "src/limit.ts" })).toBeTruthy();
 
   expect(slot.getByText("Adds a **token bucket** in front of `/login`.")).toBeTruthy();
   expect(slot.getByText("security")).toBeTruthy();
@@ -437,7 +508,9 @@ test("a pull request opens on its summary, current in the Inbox tab", async () =
   expect(grace!.getByText("grace")).toBeTruthy();
   expect(grace!.getByText("Approved")).toBeTruthy();
   const checksSection = within(slot.getByRole("region", { name: "Checks" }));
-  expect(await checksSection.findByText("1 failing, 1 passed")).toBeTruthy();
+  expect(await checksSection.findByRole("button", { name: "Fix" })).toBeTruthy();
+  expect(checksSection.getByRole("list", { name: "Check runs" })).toBeTruthy();
+  expect(checksSection.queryByRole("button", { expanded: false })).toBeNull();
 
   const activity = within(slot.getByRole("region", { name: "Activity" }));
   expect(activity.getByText("feat(auth): add a token bucket")).toBeTruthy();
@@ -453,24 +526,52 @@ test("a pull request opens on its summary, current in the Inbox tab", async () =
   slot.lifecycle.unmount();
 });
 
-test("the tabs and View all change the URL, not local state", async () => {
-  const slot = await page(PR_PATH);
-  await slot.findByRole("heading", { level: 1 });
-  selectTab(slot.getByRole("tab", { name: /Changes/ }));
-  const viewAll = await slot.findByRole("button", { name: "View all 2" });
-  fireEvent.click(viewAll);
-  expect(slot.navigateCalls).toEqual([
-    {
-      method: "toPluginPanel",
-      path: "code-review",
-      options: { subPath: `@scott/${PR_PATH}/changes` },
+test("old section links open the complete review without tabs", async () => {
+  for (const section of ["summary", "changes", "checks"]) {
+    const slot = await page(`${PR_PATH}/${section}`);
+    expect(await slot.findByRole("region", { name: "Description" })).toBeTruthy();
+    expect(await slot.findByRole("button", { name: "Fix" })).toBeTruthy();
+    expect(await slot.findByRole("article", { name: "src/limit.ts" })).toBeTruthy();
+    expect(slot.queryByRole("tablist", { name: "View" })).toBeNull();
+    expect(slot.navigateCalls).toEqual([]);
+    slot.lifecycle.unmount();
+  }
+});
+
+test("description and check selections survive the diff finishing its first load", async () => {
+  let finish!: (value: typeof localChanges) => void;
+  const pending = new Promise<typeof localChanges>((resolve) => {
+    finish = resolve;
+  });
+  const slot = await page(PR_PATH, { ...baseRpc, changedFiles: () => pending });
+  const check = (await slot.findByRole("checkbox", {
+    name: /Include .* in the fix/,
+  })) as HTMLInputElement;
+  fireEvent.click(check);
+  expect(check.checked).toBe(false);
+  expect(slot.getByRole("region", { name: "Description" })).toBeTruthy();
+  expect(slot.getByText("Loading changed files…")).toBeTruthy();
+  finish({
+    ...localChanges,
+    headRefOid: pullRequest.headRefOid,
+    baseRefName: pullRequest.baseRefName,
+  });
+  await slot.findByRole("article", { name: "src/limit.ts" });
+  expect(slot.getByRole("checkbox", { name: /Include .* in the fix/ })).toBe(check);
+  expect(check.checked).toBe(false);
+  slot.lifecycle.unmount();
+});
+
+test("a diff load failure leaves the description and checks available", async () => {
+  const slot = await page(PR_PATH, {
+    ...baseRpc,
+    changedFiles: () => {
+      throw new Error("Files unavailable");
     },
-    {
-      method: "toPluginPanel",
-      path: "code-review",
-      options: { subPath: `@scott/${PR_PATH}/checks` },
-    },
-  ]);
+  });
+  expect(await slot.findByText("Changed files failed to load", {}, { timeout: 5000 })).toBeTruthy();
+  expect(slot.getByRole("region", { name: "Description" })).toBeTruthy();
+  expect(slot.getByRole("button", { name: "Fix" })).toBeTruthy();
   slot.lifecycle.unmount();
 });
 
@@ -481,13 +582,13 @@ test("merge conflicts are flagged only while the pull request is open", async ()
   open.lifecycle.unmount();
 
   for (const state of ["closed", "merged"] as const) {
-    pluginQueryClient.clear();
+    queryClient.clear();
     const done = await page(PR_PATH, {
       ...baseRpc,
       pullRequest: () => ({ ...conflicting, state }),
     });
     await done.findByRole("heading", { level: 1 });
-    expect(done.queryByText("Merge conflicts")).toBeNull();
+    await gone(() => done.queryByText("Merge conflicts"));
     done.lifecycle.unmount();
   }
 });
@@ -888,7 +989,7 @@ test("a refusal that lands as the popover closes is kept for the next opening", 
   await dialog.findByRole("button", { name: "Submitting…" });
 
   // Escape lands the moment the refusal is cached, before any render shows it.
-  const cache = pluginQueryClient.getMutationCache();
+  const cache = queryClient.getMutationCache();
   const stop = cache.subscribe((event) => {
     if (event.type !== "updated" || event.mutation.state.status !== "error") return;
     stop();

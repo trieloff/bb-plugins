@@ -18,15 +18,16 @@ import { CONTROL_HOVER_TRANSITION } from "./components/ui/motion.ts";
 import { cn } from "./lib/utils.ts";
 import { CommitRowsSkeleton, FileRowsSkeleton, Notice, errorText } from "./notice.tsx";
 import { BASE_HISTORY_PAGE, COMMIT_QUERY } from "./query-client.ts";
-import { rpc } from "./rpc.ts";
+import { useRpcQuery } from "./rpc.ts";
 import { storedAnswer } from "./stored-queries.ts";
-import { shortId, subject } from "./format.ts";
+import { subject } from "./format.ts";
 import { When } from "./when.tsx";
 import { AskAgentButton, useAskAgent } from "./ask-agent.tsx";
 import { BranchActions, BranchName } from "./branch-actions.tsx";
 import { usePatches, usePatchesIntent } from "./file-cards.tsx";
 import { ChangedFilesCard, Count, FileList, LineStats, useListMode } from "./file-list.tsx";
 import type { WorkspaceTarget } from "./branch-actions.tsx";
+import { useBoardWorkspace, useNativeAgentPrompts } from "./board-context.tsx";
 
 /**
  * The workspace drawn the way GitButler desktop draws a stack lane: branch
@@ -57,7 +58,7 @@ export type CommitRef = {
 const CARD = "overflow-hidden rounded-lg border border-border bg-card";
 // Inside a card: a divider and a muted label, as GitButler heads a sub-list.
 const CARD_LABEL =
-  "flex items-center gap-1.5 border-t border-border px-2.5 py-1.5 text-[11px] font-medium text-muted-foreground";
+  "flex items-center gap-1.5 border-t border-border px-3 py-2 text-[11px] font-medium text-muted-foreground";
 
 /*
  * GitButler's commit states, in bb's palette. Text colour, not background, so
@@ -158,7 +159,6 @@ function CommitRow({
   diamond,
   bottom,
   last,
-  meta,
 }: {
   commit: CommitRef & { conflicted?: boolean };
   /** Where a commit off the workspace sits, so its diff goes straight to git. */
@@ -167,7 +167,6 @@ function CommitRow({
   diamond: boolean;
   bottom?: Segment;
   last: boolean;
-  meta?: ReactNode;
 }) {
   const expansion = useContext(CommitExpansionContext)!;
   // By change id, so an open commit stays open when GitButler rewrites it.
@@ -187,13 +186,13 @@ function CommitRow({
         type="button"
         className={cn(
           // The card clips outside the row, so the focus outline is drawn inside it.
-          "relative flex w-full min-w-0 cursor-pointer items-stretch text-start hover:bg-state-hover focus-visible:-outline-offset-2",
-          commit.conflicted && "bg-surface-destructive",
+          "group relative flex w-full min-w-0 cursor-pointer items-stretch text-start hover:bg-state-hover focus-visible:-outline-offset-2 aria-expanded:bg-state-hover",
+          commit.conflicted && "bg-surface-destructive aria-expanded:bg-surface-destructive",
         )}
         onClick={() => expansion.onToggle(key)}
         {...(open ? {} : intent)}
         aria-expanded={open}
-        title={`${shortId(commit.commitId)} ${title}`}
+        title={title || "No commit message"}
       >
         {/* GitButler's marker for the open commit, on the card's edge. */}
         {open ? (
@@ -206,7 +205,7 @@ function CommitRow({
         {/* The rule stops at the rail, so the graph line never breaks. */}
         <span
           className={cn(
-            "flex min-w-0 flex-1 items-center gap-2 py-2 pe-2.5",
+            "flex min-w-0 flex-1 items-center gap-2 py-2 pe-3",
             !last && !open && "border-b border-border",
           )}
         >
@@ -226,15 +225,19 @@ function CommitRow({
           >
             {title || "No commit message"}
           </span>
-          <span className="flex shrink-0 gap-1.5 text-[11px] tabular-nums text-muted-foreground">
-            {meta}
-            {/* Rewrites itself as the panel ticks, so tabular digits stop the row twitching. */}
+          {/* Rewrites itself as the panel ticks, so tabular digits stop the row twitching. */}
+          <span className="shrink-0 text-[11px] text-muted-foreground tabular-nums">
             <When value={commit.createdAt} />
           </span>
+          <Icon
+            name="ChevronDown"
+            className="size-3 shrink-0 -rotate-90 text-muted-foreground transition-transform duration-150 group-aria-expanded:rotate-0 motion-reduce:transition-none"
+            aria-hidden
+          />
         </span>
       </button>
       {open ? (
-        <div className="relative px-2.5 pt-0.5 pb-2.5">
+        <div className="relative px-3 pt-0.5 pb-3">
           {/* The rail runs on behind the card, so the graph reads unbroken. */}
           <span
             className={cn(
@@ -290,7 +293,10 @@ function CommitFiles({
   }
   return (
     <div
-      className={cn("transition-opacity", patches.isPlaceholderData && "opacity-70")}
+      className={cn(
+        "transition-opacity duration-150 motion-reduce:transition-none",
+        patches.isPlaceholderData && "opacity-70",
+      )}
       aria-busy={patches.isPlaceholderData}
     >
       <ChangesCard
@@ -343,10 +349,12 @@ function ChangesCard({
 const QUOTED_PATHS_MAX = 20;
 
 /** What the reader asks the agent when a turn left files uncommitted. */
-function commitRequest(changes: readonly FileChange[]): string {
+function commitRequest(changes: readonly FileChange[], nativePrompt?: string): string {
   const paths = changes.slice(0, QUOTED_PATHS_MAX).map((change) => change.path);
   const rest = changes.length - paths.length;
   const list = rest > 0 ? `${paths.join(", ")} and ${rest} more` : paths.join(", ");
+  if (nativePrompt !== undefined)
+    return `${nativePrompt}\n\nFiles: ${JSON.stringify(paths)}${rest > 0 ? `\nAdditional files: ${rest}` : ""}`;
   return changes.length === 1
     ? `This file is uncommitted: ${list}. Commit it to the right branch with but.`
     : `These ${changes.length} files are uncommitted: ${list}. Commit them to the right branch with but.`;
@@ -368,6 +376,8 @@ export function UncommittedCard({
   attention?: boolean;
 }) {
   const ask = useAskAgent();
+  const native = useBoardWorkspace()?.checkoutIdentity?.kind === "git";
+  const prompts = useNativeAgentPrompts();
   const flagged = attention && changes.length > 0;
   return (
     <ChangesCard
@@ -380,8 +390,8 @@ export function UncommittedCard({
           <Button
             variant="outline"
             size="sm"
-            className="h-6 gap-1 px-2 text-xs font-normal"
-            onClick={() => ask(commitRequest(changes))}
+            className="h-7 gap-1.5 px-2.5 text-xs font-normal"
+            onClick={() => ask(commitRequest(changes, native ? prompts?.commit : undefined))}
           >
             <Icon name="MessageSquarePlus" className="size-3" aria-hidden />
             Ask agent to commit
@@ -408,33 +418,32 @@ function CardHeader({
   trailing?: ReactNode;
 }) {
   return (
-    <header className="flex min-w-0 flex-col gap-1.5 px-2.5 py-2">
+    <header className="flex min-w-0 flex-col gap-2 px-3 py-2">
       {/*
-       * The chips once shared one line with the name at any width, and on a
-       * narrow panel they squeezed it to a few letters. The name keeps room
-       * to be read, and the chips wrap to a line of their own when it runs out.
+       * Compact review and check chips keep the branch and its state on one
+       * line. The name truncates while its button keeps the full label.
        */}
-      <div className="flex min-w-0 flex-wrap items-center gap-x-2 gap-y-1.5">
-        <div className="flex min-w-0 flex-[1_1_10rem] items-center gap-2">
+      <div className="flex min-w-0 flex-nowrap items-center gap-2">
+        <div className="flex min-w-0 flex-1 items-center gap-2">
           {/* The square's centre sits on the commit rail's axis below it. */}
           <span
             className={cn(
-              "flex size-5 shrink-0 items-center justify-center rounded-md",
+              "flex size-4 shrink-0 items-center justify-center rounded",
               TONE[tone],
               "bg-current",
             )}
             aria-hidden
           >
-            <Icon name={icon} className="size-3.5 text-background" />
+            <Icon name={icon} className="size-3 text-background" />
           </span>
           {heading}
         </div>
         {trailing ? (
-          <div className="ms-auto flex flex-wrap items-center justify-end gap-1.5">{trailing}</div>
+          <div className="flex shrink-0 flex-nowrap items-center gap-1">{trailing}</div>
         ) : null}
       </div>
       {details ? (
-        <p className="flex min-w-0 items-center gap-1.5 overflow-hidden whitespace-nowrap text-[11px] text-muted-foreground">
+        <p className="flex min-w-0 flex-wrap items-center gap-x-1.5 gap-y-0.5 text-[11px] text-muted-foreground">
           {details}
         </p>
       ) : null}
@@ -443,7 +452,7 @@ function CardHeader({
 }
 
 const CHIP =
-  "inline-flex h-4.5 shrink-0 items-center gap-1 rounded-full bg-secondary px-1.5 text-[11px] font-semibold whitespace-nowrap text-secondary-foreground";
+  "inline-flex h-5 shrink-0 items-center gap-1 rounded-full bg-secondary px-1.5 text-[11px] font-medium whitespace-nowrap text-secondary-foreground";
 
 /** A small pill beside the branch name, so status costs no row of its own. */
 export function Chip({
@@ -463,8 +472,8 @@ export function Chip({
 }
 
 /**
- * The review's checks overall, in bb's feedback colours. Said in words too:
- * an icon alone left the reader to guess what the green tick was about.
+ * The review's checks overall, in bb's feedback colours. Compact icons retain
+ * their full status in accessible text and a title.
  */
 const CI_LOOK: Readonly<
   Record<NonNullable<Branch["ci"]>, { icon: string; tone: string; label: string }>
@@ -478,9 +487,8 @@ const OUTLINE_CHIP = "bg-transparent ring-1 ring-border ring-inset";
 
 /**
  * The checks chip. Failing checks are a job for the agent, so that chip asks
- * it to find and fix them. The panel itself never pushes a fix. Its name and
- * the ask icon say so, since a title is out of reach on touch and to a
- * screen reader.
+ * it to find and fix them. The panel itself never pushes a fix. Its accessible
+ * name describes that action while the status icon keeps the header compact.
  */
 function ChecksChip({ branch, review }: { branch: Branch; review: string | null }) {
   const ask = useAskAgent();
@@ -489,11 +497,15 @@ function ChecksChip({ branch, review }: { branch: Branch; review: string | null 
   const content = (
     <>
       <Icon name={look.icon} className="size-3" aria-hidden />
-      {look.label}
+      <span className="sr-only">{look.label}</span>
     </>
   );
   if (branch.ci !== "failure" || !ask) {
-    return <Chip className={cn(OUTLINE_CHIP, look.tone)}>{content}</Chip>;
+    return (
+      <Chip className={cn(OUTLINE_CHIP, look.tone)} title={look.label}>
+        {content}
+      </Chip>
+    );
   }
   return (
     <button
@@ -514,17 +526,21 @@ function ChecksChip({ branch, review }: { branch: Branch; review: string | null 
       }
     >
       {content}
-      <Icon name="MessageSquarePlus" className="size-3" aria-hidden />
     </button>
   );
 }
 
-/** How often review states are read again. The read can ask the forge, so not on the board's poll. */
-const REVIEWS_POLL_MS = 60_000;
+/**
+ * How often review states are read again. The read can ask the forge, which
+ * nothing on this machine hears from, so it is polled, slowly. A push, a
+ * land, a finished PR subthread, or an agent's turn reads it at once.
+ */
+const REVIEWS_POLL_MS = 5 * 60_000;
 
 /** A branch's review, from the one read every card of the repository shares. */
 function useBranchReview(target: WorkspaceTarget, branch: string): BranchReview | null {
-  const reviews = rpc.reviews.useQuery(target, {
+  const reviews = useRpcQuery("reviews", target, {
+    ...storedAnswer("reviews", target),
     staleTime: REVIEWS_POLL_MS,
     refetchInterval: REVIEWS_POLL_MS,
   });
@@ -561,10 +577,11 @@ function ReviewChip({
     <>
       <Icon
         name={opening ? "Spinner" : (look?.icon ?? "GitPullRequest")}
-        className={cn("size-3", look?.tone, opening && "animate-spin")}
+        className={cn("size-3", look?.tone, opening && "animate-spin motion-reduce:animate-none")}
         aria-hidden
       />
-      {look ? `${look.label} ${id}` : `PR ${id}`}
+      <span className="sr-only">{look ? look.label : "PR"} </span>
+      {id}
     </>
   );
   const className = cn(CHIP, "cursor-pointer hover:bg-secondary/80");
@@ -594,7 +611,7 @@ function ReviewChip({
  */
 function useReviewLink(target: WorkspaceTarget, branch: string) {
   const navigate = useBbNavigate();
-  const link = rpc.reviewUrl.useQuery({ ...target, branch }, { enabled: false });
+  const link = useRpcQuery("reviewUrl", { ...target, branch }, { enabled: false });
   // This card's last click, not the shared cache: a lookup that failed before
   // the panel remounted is not news to a reader who has not clicked since.
   const [problem, setProblem] = useState<string | null>(null);
@@ -723,7 +740,7 @@ function BranchCard({
         </>
       ) : null}
       {branch.commits.length === 0 && upstream.length === 0 ? (
-        <p className="border-t border-border px-2.5 py-2 italic text-muted-foreground">
+        <p className="border-t border-border px-3 py-3 text-xs text-muted-foreground">
           No commits yet. Commit on this branch and they appear here.
         </p>
       ) : null}
@@ -876,9 +893,16 @@ export function BaseCard({
   upstream?: Upstream | null;
 }) {
   const { limit, grow } = useHistoryWindow(base.commitId);
-
-  const input = { threadId, repositoryKey, from: base.commitId, offset: 0, limit };
-  const history = rpc.baseHistory.useQuery(input, {
+  const checkout = useBoardWorkspace()?.checkout;
+  const input = {
+    threadId,
+    repositoryKey,
+    from: base.commitId,
+    offset: 0,
+    limit,
+    checkout,
+  };
+  const history = useRpcQuery("baseHistory", input, {
     ...storedAnswer("baseHistory", input),
     // History under a commit id never changes, so it is read once per base.
     ...COMMIT_QUERY,
@@ -922,7 +946,6 @@ export function BaseCard({
           bottom={commits.length > 0 ? "solid" : "dashed"}
           // A labelled section always follows, and its label draws the rule.
           last
-          meta={<span className="max-w-24 truncate">{base.authorName}</span>}
         />
       </ul>
       {/* The list below carried no label once, so it read as commits from nowhere. */}
@@ -930,7 +953,7 @@ export function BaseCard({
       {history.isPending ? (
         <CommitRowsSkeleton label="Loading history…" rows={4} />
       ) : history.isError || history.data.reason ? (
-        <div className="px-2.5">
+        <div className="px-3">
           <Notice
             title={history.isError ? "History failed to load" : "History unavailable"}
             detail={history.isError ? errorText(history.error) : history.data.reason}
@@ -948,7 +971,6 @@ export function BaseCard({
               diamond
               bottom={index === commits.length - 1 ? "dashed" : "solid"}
               last={index === commits.length - 1}
-              meta={<span className="max-w-24 truncate">{commit.authorName}</span>}
             />
           ))}
         </ul>
@@ -969,16 +991,22 @@ function LoadMore({
   onLoad: () => void;
 }) {
   return (
-    <footer className="border-t border-border bg-secondary/40 px-2.5 py-2">
+    <footer className="border-t border-border bg-secondary/20 px-3 py-2.5">
       <Button
         variant="outline"
         size="sm"
-        className="h-6 gap-1 px-2.5 text-xs font-normal"
+        className="h-7 gap-1.5 px-2.5 text-xs font-normal"
         disabled={disabled}
         aria-busy={loading}
         onClick={onLoad}
       >
-        {loading ? <Icon name="Spinner" className="size-3 animate-spin" aria-hidden /> : null}
+        {loading ? (
+          <Icon
+            name="Spinner"
+            className="size-3 animate-spin motion-reduce:animate-none"
+            aria-hidden
+          />
+        ) : null}
         {/* Names what is hidden without claiming a count the CLI has not sent. */}
         Load more commits
       </Button>

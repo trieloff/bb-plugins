@@ -1,39 +1,65 @@
-import { defineMutation } from "@bb-kit/core/rpc";
+import type { GitButlerContext } from "../lib/context.ts";
 import { z } from "zod";
-import { branchNameSchema, repositoryKeySchema } from "../../shared/schema.ts";
+import {
+  checkoutSelectionSchema,
+  observedCheckoutSchema,
+  branchNameSchema,
+  repositoryKeySchema,
+} from "../../shared/schema.ts";
 import { reviewPrompt } from "../lib/prompts.ts";
-import { readReviewRequests, recordReviewRequest } from "../lib/review-requests.ts";
+import { claimReviewRequest } from "../lib/review-requests.ts";
 import { locateRepository, spawnSubthread } from "../lib/subthreads.ts";
 
-/**
- * Create PR hands the branch to a subthread of the reader's thread. It shares
- * the thread's environment, so it runs `but` on the same workspace, and it is
- * a visible child, so the reader can watch it and answer it.
- */
-export const requestReview = defineMutation({
+export const requestReviewContract = {
   input: z
     .object({
       threadId: z.string().min(1),
+      checkout: checkoutSelectionSchema.optional(),
       repositoryKey: repositoryKeySchema.optional(),
       /** The environment of the board the reader acted on. */
       environmentId: z.string().min(1).optional(),
+      observed: observedCheckoutSchema.optional(),
       branch: branchNameSchema,
     })
     .strict(),
   output: z.object({ threadId: z.string() }).strict(),
-  async execute(ctx, { threadId, repositoryKey, environmentId, branch }) {
-    const repository = await locateRepository(ctx.bb, threadId, repositoryKey, environmentId);
-    // One subthread per branch: asking again while it works returns the same one.
-    const running = (await readReviewRequests(ctx.bb, threadId, repository)).find(
-      (request) => request.branch === branch && request.running,
-    );
-    if (running) return { threadId: running.threadId };
+};
 
-    const childId = await spawnSubthread(ctx.bb, threadId, repository, {
+/**
+ * Create PR hands the branch to a visible child on the selected checkout.
+ * The child uses GitButler or native Git according to that checkout's identity.
+ */
+export async function requestReview(
+  ctx: GitButlerContext,
+  {
+    threadId,
+    checkout,
+    repositoryKey,
+    environmentId,
+    observed,
+    branch,
+  }: z.output<typeof requestReviewContract.input>,
+): Promise<z.input<typeof requestReviewContract.output>> {
+  const repository = await locateRepository(
+    ctx.bb,
+    threadId,
+    repositoryKey,
+    environmentId,
+    checkout,
+    observed,
+    true,
+  );
+  if (repository.identity?.kind === "git" && repository.identity.branch !== branch) {
+    throw new Error(
+      "This checkout changed branches since the board was read. Refresh and try again.",
+    );
+  }
+  const childId = await claimReviewRequest(ctx.bb, threadId, repository, branch, () =>
+    spawnSubthread(ctx.bb, threadId, repository, {
+      operation: "review",
       title: `Create PR for ${branch}`,
-      prompt: reviewPrompt(branch, repository.path),
-    });
-    await recordReviewRequest(ctx.bb, threadId, repository, { branch, threadId: childId });
-    return { threadId: childId };
-  },
-});
+      prompt: reviewPrompt(branch, repository.path, repository.identity?.kind),
+    }),
+  );
+  return { threadId: childId };
+}

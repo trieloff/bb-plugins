@@ -1,10 +1,9 @@
-import { definePlugin } from "@bb-kit/core/plugin";
-import { api } from "../rpc/api.ts";
-import { liveFile } from "../rpc/live-file.ts";
+import { api, apiContract } from "../rpc/api.ts";
+import { liveFile, liveFileContract } from "../rpc/live-file.ts";
 import { randomUUID } from "node:crypto";
 import { existsSync, readFileSync } from "node:fs";
 import path from "node:path";
-import type { BbPluginApi } from "@get-bb/plugin-sdk";
+import { defineRpcContract, type BbPluginApi } from "@get-bb/plugin-sdk";
 import { createFakePluginHost } from "@get-bb/plugin-sdk/testing";
 import { afterEach, beforeEach, expect, test, vi } from "vitest";
 import { PNG } from "pngjs";
@@ -15,6 +14,7 @@ import type { Engine, WhiteboardSettings } from "../../shared/contracts/engine.t
 import { panelParamsJson, panelTabId } from "../../shared/contracts/panel.ts";
 import { ReviewStore } from "./vendor/review/src/review-api/store.ts";
 import { createEngine, collectApiResponse } from "./engine.ts";
+import { BB_PLUGIN_DATABASE } from "./sqlite.ts";
 import { forgetExists } from "./host-io/fs.ts";
 import { forgetRepoContext } from "./host-io/local-vcs.ts";
 import { gitFixture, type GitFixture } from "./host-io/testing/git-fixture.ts";
@@ -38,8 +38,9 @@ let repositoryId: string;
 const tabs = new Map<string, { revision: number; tabs: Array<Record<string, unknown>> }>();
 /** Background services by name. A reload re-registers them, as a new plugin load would. */
 const services = new Map<string, { start(signal: AbortSignal): void | Promise<void> }>();
+let scratchpadEnabled = false;
 const settings: WhiteboardSettings = {
-  scratchpadEnabled: () => false,
+  scratchpadEnabled: () => scratchpadEnabled,
   softwareMapEnabled: () => false,
   subscribe: () => () => {},
 };
@@ -52,8 +53,8 @@ const post = async (path: string, body: unknown, threadId?: string) => {
   });
   return { status: response.status, body: JSON.parse(response.body) };
 };
-const get = async (path: string) => {
-  const response = await engine.request({ method: "GET", path });
+const get = async (path: string, threadId?: string) => {
+  const response = await engine.request({ method: "GET", path, threadId });
   return { status: response.status, body: JSON.parse(response.body) };
 };
 const create = async (threadId?: string, live = false) => {
@@ -76,6 +77,7 @@ const create = async (threadId?: string, live = false) => {
 };
 
 beforeEach(async () => {
+  scratchpadEnabled = false;
   repo = gitFixture("whiteboard-engine-");
   host = createFakePluginHost({ pluginId: "whiteboard" });
   client = createInProcessHostClient();
@@ -132,11 +134,10 @@ beforeEach(async () => {
     },
   } as unknown as BbPluginApi;
   engine = createEngine(bb, settings);
-  await definePlugin({
-    pluginId: "whiteboard",
-    rpc: { api, liveFile },
-    services: () => ({ engine }),
-  })(bb);
+  bb.rpc.register(defineRpcContract({ api: apiContract, liveFile: liveFileContract }), {
+    api: (input) => api({ bb, engine }, input),
+    liveFile: (input) => liveFile({ bb, engine }, input),
+  });
   const registered = await post("/repositories", { path: repo.root });
   expect(registered.status).toBe(200);
   repositoryId = registered.body.id;
@@ -309,7 +310,7 @@ test("watch snapshots cancel their subscriptions and refetch fresh state", async
   await expect(engine.client().read("/capabilities")).rejects.toThrow(
     "Whiteboard is shutting down.",
   );
-  expect(UI_INTEREST_TTL_MS).toBe(90_000);
+  expect(UI_INTEREST_TTL_MS).toBe(150_000);
   spy.mockRestore();
 });
 
@@ -483,7 +484,7 @@ test("host watching eventually invalidates cached working state after a real com
   );
 });
 
-test("interest expires after 90 seconds and dispose leaves no engine timers", async () => {
+test("interest expires after 150 seconds and dispose leaves no engine timers", async () => {
   const created = await create();
   await engine.dispose();
   vi.useFakeTimers();
@@ -513,8 +514,8 @@ test("interest expires after 90 seconds and dispose leaves no engine timers", as
 /** Two connected machines: thread-less calls can no longer fall back to the only host. */
 const twoHosts = () =>
   vi.spyOn(bb.sdk.hosts, "list").mockResolvedValue([
-    { id: IN_PROCESS_HOST_ID, name: "Personal Mac", type: "persistent", status: "connected" },
-    { id: "second-host", name: "Dev Mac", type: "persistent", status: "connected" },
+    { id: IN_PROCESS_HOST_ID, name: "Local Mac", type: "persistent", status: "connected" },
+    { id: "second-host", name: "Build Mac", type: "persistent", status: "connected" },
   ] as never);
 
 /** bb's `ApiError` for a host whose daemon is not connected. */
@@ -532,10 +533,10 @@ test("repository registration reads the path on the caller's host and names both
   expect(registered).toEqual({
     status: 409,
     body: {
-      error: `${repo.root} is already registered from another bb host (Personal Mac), and this call comes from Dev Mac. Whiteboard keys checkouts by path, so one path can belong to one host. Work on this checkout from a thread on Personal Mac, or register a checkout at a different path on Dev Mac.`,
+      error: `${repo.root} is already registered from another bb host (Local Mac), and this call comes from Build Mac. Whiteboard keys checkouts by path, so one path can belong to one host. Work on this checkout from a thread on Local Mac, or register a checkout at a different path on Build Mac.`,
     },
   });
-  // The checkout at this path on the bound host is never read for a Dev Mac caller.
+  // The checkout at this path on the bound host is never read for a Build Mac caller.
   expect(
     client.calls.slice(before).map(({ hostId, input }) => {
       const { module, fn } = input as { module?: string; fn?: string };
@@ -601,7 +602,7 @@ test("a repository host that is not connected answers 503 naming that machine", 
     status: 503,
     body: {
       error:
-        "Personal Mac is not connected to bb. Whiteboard reads this checkout on Personal Mac. Reconnect it, then retry.",
+        "Local Mac is not connected to bb. Whiteboard reads this checkout on Local Mac. Reconnect it, then retry.",
     },
   });
   vi.restoreAllMocks();
@@ -629,7 +630,7 @@ test("Home's info probes the hosts that hold repositories, not the caller's", as
   vi.restoreAllMocks();
 });
 
-/** A second repository, bound to Dev Mac (`second-host`). */
+/** A second repository, bound to Build Mac (`second-host`). */
 const bindDevMacRepository = () =>
   bb.storage
     .database()
@@ -650,7 +651,7 @@ test("Home's info answers with the first host that has diffr, without waiting fo
   const call = client.call;
   vi.spyOn(client, "call").mockImplementation(((method, input, options) => {
     if (method !== "probe") return call(method, input, options);
-    // Dev Mac's daemon is gone and bb has not noticed yet: no answer.
+    // Build Mac's daemon is gone and bb has not noticed yet: no answer.
     if (options.hostId === "second-host") return new Promise(() => {});
     return Promise.resolve(probeResult("/bin/diffr"));
   }) as typeof client.call);
@@ -672,7 +673,7 @@ test("Home's info logs a host that is not connected at debug, not as a warning",
   expect(await engine.info({})).toMatchObject({ structuralDiffEnabled: false });
   expect(warn).not.toHaveBeenCalled();
   expect(debug).toHaveBeenCalledWith(
-    "whiteboard: structural diff capability could not be probed: HostUnavailableError: Dev Mac is not connected to bb. Whiteboard reads this checkout on Dev Mac. Reconnect it, then retry.",
+    "whiteboard: structural diff capability could not be probed: HostUnavailableError: Build Mac is not connected to bb. Whiteboard reads this checkout on Build Mac. Reconnect it, then retry.",
   );
   vi.restoreAllMocks();
 });
@@ -710,6 +711,27 @@ test("a thread-less stack read asks the host of the session's repository", async
   });
   expect(asked).toEqual([IN_PROCESS_HOST_ID]);
   vi.restoreAllMocks();
+});
+
+test("arms the checkout and its common directory with the repository's resolved common directory", async () => {
+  const live = await create(undefined, true);
+  await get(`/${live.reviewId}/diff?format=files`);
+  const common = path.join(repo.root, ".git");
+  await vi.waitFor(() =>
+    expect(
+      client.calls
+        .filter((entry) => entry.method === "watchWorktree")
+        .map((entry) => {
+          const { rootPath, gitCommonDir } = entry.input as Record<string, string>;
+          return { rootPath, gitCommonDir };
+        }),
+    ).toEqual(
+      expect.arrayContaining([
+        { rootPath: repo.root, gitCommonDir: common },
+        { rootPath: common, gitCommonDir: common },
+      ]),
+    ),
+  );
 });
 
 test("with no panel open, a watch the host dropped without a worker exit is armed again", async () => {
@@ -1053,3 +1075,162 @@ test.skipIf(!HAS_DIFFR)(
     expect(events.at(-1)).toEqual({ type: "complete", succeeded: 0, failed: 0 });
   },
 );
+
+test("scratchpad aliases isolate each thread's document, leases, catalog, and restored tab", async () => {
+  scratchpadEnabled = true;
+  const [first, second] = await Promise.all([
+    get("/scratchpad?full=true", "t1"),
+    get("/scratchpad?full=true", "t2"),
+  ]);
+  expect(first.status).toBe(200);
+  expect(second.status).toBe(200);
+  expect(first.body).toMatchObject({
+    kind: "scratchpad",
+    title: "Scratchpad",
+    document: [],
+  });
+  expect(second.body).toMatchObject({
+    kind: "scratchpad",
+    title: "Scratchpad",
+    document: [],
+  });
+  expect(first.body.reviewId).not.toBe(second.body.reviewId);
+  const lease1 = randomUUID();
+  const lease2 = randomUUID();
+  expect(
+    (await post("/scratchpad/activity", { action: "begin", leaseId: lease1 }, "t1")).status,
+  ).toBe(200);
+  expect(
+    (await post("/scratchpad/activity", { action: "begin", leaseId: lease2 }, "t2")).status,
+  ).toBe(200);
+  expect(
+    (
+      await post(
+        "/commands",
+        {
+          commandId: randomUUID(),
+          leaseId: lease1,
+          operation: {
+            type: "edit",
+            reviewId: "scratchpad",
+            edit: {
+              type: "insert",
+              content: { type: "markdown", markdown: "Only thread one's design" },
+            },
+          },
+        },
+        "t1",
+      )
+    ).status,
+  ).toBe(200);
+  expect((await get("/scratchpad?full=true", "t1")).body.document).toEqual([
+    expect.objectContaining({ type: "markdown", markdown: "Only thread one's design" }),
+  ]);
+  expect((await get("/scratchpad?full=true", "t2")).body.document).toEqual([]);
+  expect((await get("", "t1")).body.map((r: { reviewId: string }) => r.reviewId)).toEqual([
+    first.body.reviewId,
+  ]);
+  expect((await get("", "t2")).body.map((r: { reviewId: string }) => r.reviewId)).toEqual([
+    second.body.reviewId,
+  ]);
+  expect(await engine.info({ threadId: "t2", sessionId: "scratchpad" })).toMatchObject({
+    sessionId: second.body.reviewId,
+  });
+  await engine.dispose();
+  engine = createEngine(bb, settings);
+  expect((await get("/scratchpad?full=true", "t1")).body).toMatchObject({
+    reviewId: first.body.reviewId,
+    document: [expect.objectContaining({ markdown: "Only thread one's design" })],
+  });
+  expect((await get("/scratchpad?full=true", "t2")).body).toMatchObject({
+    reviewId: second.body.reviewId,
+    document: [],
+  });
+});
+
+test("another thread cannot read, open, lease, edit, or restore a scratchpad by its canonical id", async () => {
+  scratchpadEnabled = true;
+  const own = await get("/scratchpad?full=true", "t1");
+  expect(own.status).toBe(200);
+  const id = own.body.reviewId;
+  const ownVersion = own.body.version;
+  for (const suffix of ["", "/history", "/watch"])
+    expect((await get(`/${id}${suffix}`, "t2")).status).toBe(404);
+  expect(
+    (await post(`/${id}/activity`, { action: "begin", leaseId: randomUUID() }, "t2")).status,
+  ).toBe(404);
+  expect((await post(`/${id}/open`, {}, "t2")).status).toBe(404);
+  const subscriptions = encodeURIComponent(JSON.stringify([{ reviewId: id, mode: "structural" }]));
+  expect((await get(`/watch?subscriptions=${subscriptions}`, "t2")).status).toBe(404);
+  for (const operation of [
+    {
+      type: "edit",
+      reviewId: id,
+      edit: { type: "insert", content: { type: "markdown", markdown: "Wrong thread" } },
+    },
+    { type: "restore", reviewId: id, version: ownVersion },
+  ])
+    expect((await post("/commands", { commandId: randomUUID(), operation }, "t2")).status).toBe(
+      404,
+    );
+  await expect(engine.info({ threadId: "t2", sessionId: id })).rejects.toThrow("another BB thread");
+  expect((await get("/scratchpad?full=true", "t1")).body.document).toEqual([]);
+  expect((await get("/scratchpad?full=true")).status).toBe(409);
+  expect((await get("")).body).toEqual([]);
+});
+
+test("legacy shared scratchpad content is preserved but never seeds or lists in a thread", async () => {
+  const legacy = new ReviewStore(BB_PLUGIN_DATABASE, {
+    validatePins: async () => {},
+    validateSource: async () => {},
+    validateResource: async () => {},
+  });
+  await legacy.ensureScratchpad();
+  await legacy.execute({
+    commandId: randomUUID(),
+    operation: {
+      type: "edit",
+      reviewId: "scratchpad",
+      edit: {
+        type: "insert",
+        content: { type: "markdown", markdown: "Old shared JetStream explanation" },
+      },
+    },
+  });
+  scratchpadEnabled = true;
+  const fresh = await get("/scratchpad?full=true", "t1");
+  expect(fresh.body).toMatchObject({ title: "Scratchpad", kind: "scratchpad", document: [] });
+  expect((await get("", "t1")).body.map((row: { reviewId: string }) => row.reviewId)).toEqual([
+    fresh.body.reviewId,
+  ]);
+  expect(legacy.read("scratchpad").document).toEqual([
+    expect.objectContaining({ markdown: "Old shared JetStream explanation" }),
+  ]);
+  expect((await get("")).body).toEqual([
+    expect.objectContaining({
+      reviewId: "scratchpad",
+      title: "Legacy shared scratchpad (read-only)",
+    }),
+  ]);
+  expect((await get("/scratchpad?full=true")).body.document).toEqual([
+    expect.objectContaining({ markdown: "Old shared JetStream explanation" }),
+  ]);
+  expect(
+    (
+      await post("/commands", {
+        commandId: randomUUID(),
+        operation: {
+          type: "edit",
+          reviewId: "scratchpad",
+          edit: {
+            type: "insert",
+            content: { type: "markdown", markdown: "Do not change old content" },
+          },
+        },
+      })
+    ).status,
+  ).toBe(409);
+  await legacy.close();
+  scratchpadEnabled = false;
+  expect((await get(`/${fresh.body.reviewId}?full=true`, "t1")).status).toBe(409);
+});

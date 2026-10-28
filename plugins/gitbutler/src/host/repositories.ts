@@ -2,7 +2,9 @@ import { readdir, realpath } from "node:fs/promises";
 import { basename, dirname, isAbsolute, relative, resolve, sep } from "node:path";
 import type { Repository } from "../shared/schema.ts";
 import { runGit } from "./cli.ts";
+import { isGitButlerHead } from "./git-workspace.ts";
 import { readOrigin } from "./origin.ts";
+import { remember } from "./repository-state.ts";
 
 /**
  * Repository discovery is deliberately shallow: the environment root when it
@@ -34,7 +36,17 @@ async function gitTopLevel(candidate: string, signal: AbortSignal): Promise<stri
 
 type Discovery = Array<Repository & { path: string }>;
 
-async function discover(environmentPath: string, signal: AbortSignal): Promise<Discovery> {
+/**
+ * Every handler starts here, and a panel's reads come together, so one scan
+ * answers them all for a few seconds. A write forgets it.
+ */
+function discover(environmentPath: string, signal: AbortSignal): Promise<Discovery> {
+  return remember(`discover\0${environmentPath}`, signal, (shared) =>
+    scan(environmentPath, shared),
+  );
+}
+
+async function scan(environmentPath: string, signal: AbortSignal): Promise<Discovery> {
   const root = await realpath(environmentPath);
   if ((await gitTopLevel(root, signal)) === root) {
     return [{ key: ".", name: basename(root), path: root }];
@@ -49,8 +61,8 @@ async function discover(environmentPath: string, signal: AbortSignal): Promise<D
     return [];
   }
 
-  // Every call rescans, so the entries are checked at once rather than one
-  // git spawn after another. Promise.all keeps the sorted order.
+  // The entries are checked at once rather than one git spawn after
+  // another. Promise.all keeps the sorted order.
   const checked = await Promise.all(
     entries.sort().map(async (entry) => {
       let candidate: string;
@@ -77,8 +89,8 @@ export async function listRepositories(
 
 /**
  * Resolve a caller-supplied key to a real repository path. The key comes from
- * the browser, so it is re-validated against a fresh scan every call rather
- * than trusted as a path.
+ * the browser, so it is checked against a scan of the environment, at most a
+ * few seconds old, rather than trusted as a path.
  */
 export async function resolveRepository(
   environmentPath: string,
@@ -106,7 +118,10 @@ export async function resolveRepository(
 const CHECKS_AT_ONCE = 16;
 
 /** `map` over `items`, at most `CHECKS_AT_ONCE` at a time, in order. */
-async function inBatches<T, R>(items: readonly T[], map: (item: T) => Promise<R>): Promise<R[]> {
+export async function inBatches<T, R>(
+  items: readonly T[],
+  map: (item: T) => Promise<R>,
+): Promise<R[]> {
   const results: R[] = [];
   for (let start = 0; start < items.length; start += CHECKS_AT_ONCE) {
     results.push(...(await Promise.all(items.slice(start, start + CHECKS_AT_ONCE).map(map))));
@@ -114,8 +129,159 @@ async function inBatches<T, R>(items: readonly T[], map: (item: T) => Promise<R>
   return results;
 }
 
-/** GitButler keeps a workspace's HEAD on its own branch, and nothing else does. */
-const WORKSPACE_HEAD = "refs/heads/gitbutler/workspace";
+/** Expanded worktree discovery never scans arbitrary neighboring directories. */
+const MAX_LINKED_CHECKOUTS = 1000;
+
+type BranchCheckout = Discovery[number] & { origin: string | null } & (
+    | { kind: "gitbutler" }
+    | { kind: "git"; branch: string }
+  );
+
+/** NUL fields preserve worktree paths containing whitespace or newlines. */
+function registeredWorktrees(output: string, namedOnly = true): string[] {
+  const paths: string[] = [];
+  for (const record of output.split("\0\0")) {
+    const fields = record.split("\0");
+    const path = fields.find((field) => field.startsWith("worktree "))?.slice(9);
+    if (
+      path &&
+      isAbsolute(path) &&
+      (!namedOnly || fields.some((field) => field.startsWith("branch refs/heads/"))) &&
+      !fields.some((field) => field === "bare" || field.startsWith("prunable"))
+    ) {
+      paths.push(path);
+      if (namedOnly && paths.length === MAX_LINKED_CHECKOUTS) break;
+    }
+  }
+  return paths;
+}
+
+/** Keep bb's root-or-repos-child grammar while filtering unrelated environments without Git. */
+async function knownRegistryRoots(
+  paths: readonly string[],
+  registered: ReadonlySet<string>,
+): Promise<Set<string>> {
+  const possibleRoots = new Set(registered);
+  for (const checkout of registered) {
+    const parent = dirname(checkout);
+    if (basename(parent) === REPOS_DIRECTORY) possibleRoots.add(dirname(parent));
+  }
+  const known = (
+    await inBatches(paths, (candidate) => realpath(candidate).catch(() => null))
+  ).filter((candidate): candidate is string => candidate !== null && possibleRoots.has(candidate));
+  return new Set(known);
+}
+
+/** Validate one selected path directly against known roots and Git's registry. */
+export async function resolveKnownCheckout(
+  path: string,
+  selection: { paths: readonly string[]; origin: string },
+  signal: AbortSignal,
+): Promise<Discovery[number]> {
+  const canonical = await realpath(path);
+  const refuse = () =>
+    new NoRepositoryError(
+      "That checkout is no longer registered for this repository. Refresh the board.",
+    );
+  if ((await gitTopLevel(canonical, signal)) !== canonical) throw refuse();
+  const listed = await runGit(canonical, ["worktree", "list", "--porcelain", "-z"], signal);
+  const registered = new Set(
+    (
+      await inBatches(registeredWorktrees(listed, false), (candidate) =>
+        realpath(candidate).catch(() => null),
+      )
+    ).filter((candidate) => candidate !== null),
+  );
+  if (!registered.has(canonical) || (await readOrigin(canonical, signal)) !== selection.origin)
+    throw refuse();
+  const ownCommon = await runGit(canonical, ["rev-parse", "--git-common-dir"], signal);
+  const commonDir = await realpath(resolve(canonical, ownCommon.trim()));
+  for (const candidate of await knownRegistryRoots(selection.paths, registered)) {
+    const roots = await discover(candidate, signal);
+    for (const root of roots) {
+      if (!registered.has(root.path) || (await readOrigin(root.path, signal)) !== selection.origin)
+        continue;
+      const common = await runGit(root.path, ["rev-parse", "--git-common-dir"], signal);
+      if ((await realpath(resolve(root.path, common.trim()))) === commonDir)
+        return { key: ".", name: basename(canonical), path: canonical };
+    }
+  }
+  throw refuse();
+}
+
+/**
+ * Named checkouts for the read-only machine list. Alongside bb's known
+ * repositories, Git's own worktree registry can name isolated checkouts
+ * outside bb environments. Review and mutation callers keep findCheckouts.
+ */
+export async function findBranchCheckouts(
+  paths: readonly string[],
+  origin: string,
+  signal: AbortSignal,
+): Promise<BranchCheckout[]> {
+  const found = await inBatches(paths, (path) =>
+    discover(path, signal).catch((error: unknown) => {
+      if (signal.aborted) throw error;
+      return [];
+    }),
+  );
+  const known = new Map(found.flat().map((repository) => [repository.path, repository]));
+  const sameOrigin = await inBatches([...known.values()], async (repository) =>
+    (await readOrigin(repository.path, signal)) === origin ? repository : undefined,
+  );
+  const roots = sameOrigin.filter((repository) => repository !== undefined);
+  const linked = new Set<string>();
+  for (
+    let start = 0;
+    start < roots.length && linked.size < MAX_LINKED_CHECKOUTS;
+    start += CHECKS_AT_ONCE
+  ) {
+    const registered = await inBatches(roots.slice(start, start + CHECKS_AT_ONCE), (repository) =>
+      runGit(repository.path, ["worktree", "list", "--porcelain", "-z"], signal)
+        .then(registeredWorktrees)
+        .catch((error: unknown) => {
+          if (signal.aborted) throw error;
+          return [];
+        }),
+    );
+    for (const path of registered.flat()) {
+      linked.add(path);
+      if (linked.size === MAX_LINKED_CHECKOUTS) break;
+    }
+  }
+  const expanded = await inBatches([...linked], async (path) => {
+    const canonical = await gitTopLevel(path, signal);
+    // A stale registry entry must not resolve to a parent repository instead.
+    if (!canonical || (await realpath(path).catch(() => undefined)) !== canonical) return undefined;
+    return { key: ".", name: basename(canonical), path: canonical };
+  });
+  const unique = new Map(
+    [...roots, ...expanded.filter((repository) => repository !== undefined)].map((repository) => [
+      repository.path,
+      repository,
+    ]),
+  );
+  const matched = await inBatches(
+    [...unique.values()],
+    async (repository): Promise<BranchCheckout | undefined> => {
+      const [head, own] = await Promise.all([
+        runGit(repository.path, ["symbolic-ref", "-q", "HEAD"], signal).catch((error: unknown) => {
+          if (signal.aborted) throw error;
+          return "";
+        }),
+        readOrigin(repository.path, signal),
+      ]);
+      const ref = head.trim();
+      if (own !== origin || !ref.startsWith("refs/heads/")) return undefined;
+      return isGitButlerHead(ref)
+        ? { ...repository, origin: own, kind: "gitbutler" }
+        : { ...repository, origin: own, kind: "git", branch: ref.slice(11) };
+    },
+  );
+  return matched
+    .filter((repository) => repository !== undefined)
+    .sort((a, b) => a.path.localeCompare(b.path));
+}
 
 /**
  * The GitButler workspaces among `paths` whose origin is `origin`, or any
@@ -145,7 +311,7 @@ export async function findCheckouts(
       readOrigin(repository.path, signal),
     ]);
     const wanted = origin === null || own === origin;
-    return head.trim() === WORKSPACE_HEAD && wanted ? { ...repository, origin: own } : undefined;
+    return isGitButlerHead(head.trim()) && wanted ? { ...repository, origin: own } : undefined;
   });
   return matched
     .filter((repository) => repository !== undefined)
@@ -174,5 +340,5 @@ export async function isKnownWorkspace(
       return "";
     },
   );
-  return head.trim() === WORKSPACE_HEAD;
+  return isGitButlerHead(head.trim());
 }

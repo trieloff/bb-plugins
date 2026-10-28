@@ -6,8 +6,9 @@ uncommitted work, and the target history below the common base.
 
 Plain `git log` is misleading inside a GitButler project — it shows the
 `gitbutler/workspace` merge commit and every branch at once, which is not the
-model you work in. This panel reads `but --json` instead, so what it shows is
-what `but status` shows.
+model you work in. This panel reads `but --json` for GitButler workspaces.
+Ordinary checkouts use Git directly to show their checked-out branch, changes,
+and history.
 
 ## What it shows
 
@@ -27,8 +28,8 @@ what `but status` shows.
 - Per-file diffs rendered by bb's own diff viewer, for any commit, the target
   history included. The diff screen opens over the workspace, and Back or
   Escape returns to the same scroll position
-- The same repository's applied branches on your other machines, one card
-  per machine. See [Other machines](#other-machines)
+- The same repository's branches in other checkouts, with their machine and
+  path. See [Other machines](#other-machines)
 - Branches GitButler knows that the workspace does not apply, under
   **Not applied**, closed until opened
 - GitButler's operation history (`but oplog`), from the header's
@@ -42,8 +43,14 @@ what `but status` shows.
   button that opens the GitButler tab.
 - The first time a thread runs in a GitButler workspace, the GitButler tab is
   added to its side panel without taking focus. A closed tab stays closed.
+- The thread's **Info** tab lists the applied **GitButler branches** with their
+  reviews, since BB's own Branch row shows only `gitbutler/workspace`. Selecting
+  a branch opens the GitButler tab.
 
 ## Branch actions
+
+The commands below describe GitButler workspaces. Ordinary Git checkouts expose
+the same controls through checkout-scoped Git operations; see [Other machines](#other-machines).
 
 The header's **Pull** fetches, then rebases every applied branch onto the
 target branch (`but pull`). It asks first when that would leave conflicted
@@ -124,17 +131,36 @@ again instead of starting a second one. Archive it to start fresh.
 
 ## Other machines
 
-Below the board, each other connected machine that has this repository applied
-in GitButler gets a card with its branches: status, PR number, commit count,
-and newest commit. The cards are read only. To change a branch there, use a
-thread on that machine.
+Below the board, other checkouts of this repository get cards showing their
+machine, path, branches, and newest commit. **Open checkout** opens that checkout
+in the full board, including diffs, Rename, Pull, Push, Create PR, Land, and Delete.
+**Back to main checkout** returns to the thread's workspace.
+
+**New chat** opens BB's native New thread screen with that checkout already
+selected. It is available on each checkout card and above an opened checkout.
+Choose your agent and write the first message there. The checkout must have a
+ready BB environment with an unarchived visible thread; for discovered Git
+worktrees without one, the click says why chat cannot start there yet.
+
+Ordinary Git checkouts need no GitButler setup. Their header's Pull updates the
+checked-out branch from its target; the branch's Pull integrates its upstream.
+Land publishes one commit on the target and requires a clean checkout. Delete
+detaches the checkout at its current commit before removing the local branch,
+preserving its files. PR and conflict subthreads run in the selected checkout.
+
+Writes recheck the checkout and refuse stale branch snapshots, branches tracked
+by a shared GitButler workspace, and checkouts another BB thread is actively
+using. Linked checkouts share a host-side write queue because they share Git refs.
+Native writes also refuse custom GitButler metadata storage that the panel cannot
+inspect safely.
 
 The panel finds them through bb: every project source and ready environment on
-each connected machine. A checkout counts when its `origin` is this one's, in
-any spelling (SSH or HTTPS), and its HEAD is on `gitbutler/workspace`. A plain
-clone, a linked worktree, or a repository without an `origin` does not count.
-An offline machine is left out until it reconnects. The cards refresh every 30
-seconds and on the header's **Refresh**.
+each connected machine, plus the linked worktrees Git registers for those
+repositories. This includes worktrees that have no separate BB environment.
+A checkout counts when its `origin` is this one's, in any spelling (SSH or HTTPS).
+Detached worktrees and repositories without an `origin` are omitted.
+An offline machine is left out until it reconnects. The cards refresh every two
+minutes, after a write to one of them, and on the header's **Refresh**.
 
 ## For other plugins
 
@@ -152,11 +178,13 @@ inbox.
 
 ## Requirements
 
-- The GitButler CLI (`but`) installed on the machine hosting the thread's
-  environment. The panel looks on `PATH` and in `/opt/homebrew/bin`,
+- Git installed on each checkout's host.
+- For GitButler workspaces, the GitButler CLI (`but`) installed on that host.
+  The panel looks on `PATH` and in `/opt/homebrew/bin`,
   `/usr/local/bin`, `~/.local/bin`, and `~/.cargo/bin`.
-- The repository set up as a GitButler project (`but setup`). The panel says so
-  and names the command when it is not.
+- Ordinary checkouts work without `but setup`; linked worktrees are never
+  converted into GitButler workspaces by the panel.
+- Create PR in ordinary checkouts requires an authenticated forge CLI on that host.
 
 ## Repository selection
 

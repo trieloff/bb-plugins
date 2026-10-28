@@ -29,18 +29,11 @@ export const ISO_DATE_PATTERN = /^\d{4}-\d{2}-\d{2}$/;
 
 export const idSchema = z.string().regex(ULID_PATTERN, "must be a ULID");
 const nonBlankStringSchema = z.string().trim().min(1, "must not be blank");
-export const presetReasoningLevelSchema = z.enum([
-  "none",
-  "low",
-  "medium",
-  "high",
-  "xhigh",
-  "ultracode",
-  "max",
-  "ultra",
-]);
+// Providers declare reasoning levels and service tiers per model, so presets
+// keep whatever id the model picker or CLI supplies.
+export const presetReasoningLevelSchema = nonBlankStringSchema;
 export type PresetReasoningLevel = z.infer<typeof presetReasoningLevelSchema>;
-export const presetServiceTierSchema = z.enum(["default", "fast"]);
+export const presetServiceTierSchema = nonBlankStringSchema;
 export type PresetServiceTier = z.infer<typeof presetServiceTierSchema>;
 export const PRESET_PERMISSION_MODES = ["accept-edits", "auto", "full"] as const;
 export const presetPermissionModeSchema = z.enum(PRESET_PERMISSION_MODES);
@@ -150,13 +143,6 @@ const commentProviderSchema = z
   })
   .strict();
 
-const displayCommentSchema = commentSchema
-  .extend({
-    threadTitle: z.string().nullable(),
-    provider: commentProviderSchema.nullable(),
-  })
-  .strict();
-
 const attachmentSchema = z
   .object({
     id: idSchema,
@@ -167,6 +153,15 @@ const attachmentSchema = z
     sizeBytes: z.number().int().nonnegative(),
     isImage: z.boolean(),
     createdAt: z.string(),
+  })
+  .strict();
+
+// A comment's attachments ride with it so the activity feed is one read.
+const displayCommentSchema = commentSchema
+  .extend({
+    threadTitle: z.string().nullable(),
+    provider: commentProviderSchema.nullable(),
+    attachments: z.array(attachmentSchema),
   })
   .strict();
 
@@ -467,6 +462,7 @@ export const tasksRpcContract = defineRpcContract({
   listTasks: {
     input: z
       .object({
+        taskIds: z.array(idSchema).max(TASKS_PAGE_MAX_LIMIT).optional(),
         projectId: idSchema.optional(),
         statuses: z.array(taskStatusSchema).optional(),
         priorities: z.array(taskPrioritySchema).optional(),
@@ -517,7 +513,8 @@ export const tasksRpcContract = defineRpcContract({
     output: z.object({ deleted: z.boolean() }).strict(),
   },
   listLabels: {
-    input: z.object({ projectId: idSchema }).strict(),
+    // Without a project, every project's labels in one read.
+    input: z.object({ projectId: idSchema.optional() }).strict(),
     output: z.object({ labels: z.array(labelSchema) }).strict(),
   },
   createComment: {
@@ -540,11 +537,19 @@ export const tasksRpcContract = defineRpcContract({
     output: z.object({ comments: z.array(displayCommentSchema) }).strict(),
   },
   listAttachments: {
-    input: z.union([
-      z.object({ taskId: idSchema }).strict(),
-      z.object({ commentId: idSchema }).strict(),
-    ]),
+    input: z.object({ taskId: idSchema }).strict(),
     output: z.object({ attachments: z.array(attachmentSchema) }).strict(),
+  },
+  // One row per requested task, so a board reads every card's count at once.
+  countTaskAttachments: {
+    input: z.object({ taskIds: z.array(idSchema).max(TASKS_PAGE_MAX_LIMIT) }).strict(),
+    output: z
+      .object({
+        counts: z.array(
+          z.object({ taskId: idSchema, count: z.number().int().nonnegative() }).strict(),
+        ),
+      })
+      .strict(),
   },
   deleteAttachment: {
     input: z
@@ -557,6 +562,15 @@ export const tasksRpcContract = defineRpcContract({
   },
   listTaskThreads: {
     input: z.object({ taskId: idSchema }).strict(),
+    output: z.object({ taskThreads: z.array(taskThreadSchema) }).strict(),
+  },
+  // Every task's live (starting or working) agent threads in one read.
+  listActiveTaskThreads: {
+    input: z.null(),
+    output: z.object({ taskThreads: z.array(taskThreadSchema) }).strict(),
+  },
+  listTaskThreadsByThread: {
+    input: z.object({ threadId: z.string().startsWith("thr_") }).strict(),
     output: z.object({ taskThreads: z.array(taskThreadSchema) }).strict(),
   },
   listTaskPullRequests: {

@@ -1,6 +1,6 @@
 import { useEffect, useId, useState } from "react";
-import type { ReactNode } from "react";
 import { UrlLink, experimental_Icon as Icon } from "@get-bb/plugin-sdk/app";
+import { checksRunning } from "../shared/schema.ts";
 import type { Check, Checks, PullRequest } from "../shared/schema.ts";
 import { Button } from "./components/ui/button.tsx";
 import { Skeleton } from "./components/ui/skeleton.tsx";
@@ -9,7 +9,7 @@ import { FixDialog } from "./fix-dialog.tsx";
 import { shortSha } from "./format.ts";
 import { cn } from "./lib/utils.ts";
 import { InlineError, Notice, RetryButton, errorText } from "./notice.tsx";
-import { rpc } from "./rpc.ts";
+import { useRpcQuery } from "./rpc.ts";
 import { ChecksStateIcon } from "./status.tsx";
 
 /** While a check runs, its state is read often; once all settle, now and then, for a new push. */
@@ -47,13 +47,6 @@ export function groupChecks(checks: readonly Check[]): CheckGroup[] {
   })).filter((group) => group.checks.length > 0);
 }
 
-/** True while GitHub still has a check running, so the tab keeps polling. */
-export function checksRunning(data: Checks | undefined): boolean {
-  return (
-    data?.state === "pending" || (data?.checks.some((check) => check.state === "pending") ?? false)
-  );
-}
-
 /** `45s`, `2m 05s`, `1h 12m`. Null when either end is missing or out of order. */
 export function checkDuration(check: Pick<Check, "startedAt" | "completedAt">): string | null {
   if (!check.startedAt || !check.completedAt) return null;
@@ -67,8 +60,7 @@ export function checkDuration(check: Pick<Check, "startedAt" | "completedAt">): 
 }
 
 /**
- * The head commit's checks. The header's tab icon, the Summary, and the Checks
- * tab share it. Given the pull request's `headRefOid`, checks read for an
+ * The head commit's checks, shared by the review page's status and check list. Given the pull request's `headRefOid`, checks read for an
  * earlier head are read again at once, since settled checks are otherwise
  * read only every two minutes and a push would leave the old ones up.
  */
@@ -77,7 +69,8 @@ export function useChecks({
   account,
   headRefOid,
 }: Pick<PullRequest, "ref" | "account" | "headRefOid">) {
-  const checks = rpc.checks.useQuery(
+  const checks = useRpcQuery(
+    "checks",
     { account, ref },
     {
       staleTime: 10_000,
@@ -96,7 +89,7 @@ export function useChecks({
 }
 
 /** The pull request's checks, worst first, and the way to hand failures to an agent. */
-export function ChecksTab({ pr }: { pr: PullRequest }) {
+export function ChecksList({ pr }: { pr: PullRequest }) {
   const checks = useChecks(pr);
   if (checks.isPending) return <ChecksSkeleton />;
   if (checks.isLoadingError) {
@@ -155,30 +148,21 @@ function CheckGroups({ pr, data }: { pr: PullRequest; data: Checks }) {
 
   return (
     <div className="flex flex-col gap-2.5">
-      {groups.map((group) => (
-        <CheckSection
-          key={group.id}
-          group={group}
-          defaultOpen={group.id !== "other"}
-          action={
-            group.id === "failing" ? (
-              <FixButton
-                count={selected.length}
-                onFix={() => setFix({ open: true, checks: selected })}
-              />
-            ) : null
-          }
-        >
-          {group.checks.map((check) => (
+      {failing.length ? (
+        <FixButton count={selected.length} onFix={() => setFix({ open: true, checks: selected })} />
+      ) : null}
+      <ul aria-label="Check runs" className="min-w-0 list-none divide-y divide-border">
+        {groups
+          .flatMap((group) => [...group.checks].sort((a, b) => a.name.localeCompare(b.name)))
+          .map((check) => (
             <CheckRow
               key={check.id}
               check={check}
-              selected={group.id === "failing" ? !excluded.has(check.id) : null}
+              selected={check.state === "failure" ? !excluded.has(check.id) : null}
               onSelect={(include) => toggle(check.id, include)}
             />
           ))}
-        </CheckSection>
-      ))}
+      </ul>
       <FixDialog
         pr={pr}
         checks={fix.checks}
@@ -216,56 +200,6 @@ function FixButton({ count, onFix }: { count: number; onFix: () => void }) {
   );
 }
 
-function CheckSection({
-  group,
-  defaultOpen,
-  action,
-  children,
-}: {
-  group: CheckGroup;
-  defaultOpen: boolean;
-  action: ReactNode;
-  children: ReactNode;
-}) {
-  const [open, setOpen] = useState(defaultOpen);
-  const listId = useId();
-  return (
-    <section
-      className="overflow-hidden rounded-lg border border-border bg-card"
-      aria-label={group.title}
-    >
-      <div className="flex min-h-9 items-center gap-2 pe-2.5">
-        <button
-          type="button"
-          className="flex h-9 min-w-0 flex-1 cursor-pointer items-center gap-2 ps-2.5 text-start focus-visible:-outline-offset-2"
-          aria-expanded={open}
-          aria-controls={listId}
-          onClick={() => setOpen((current) => !current)}
-        >
-          <Icon
-            name="ChevronDown"
-            className={cn(
-              "size-3 shrink-0 text-muted-foreground transition-transform motion-reduce:transition-none",
-              !open && "-rotate-90",
-            )}
-            aria-hidden
-          />
-          <span className="truncate font-semibold">{group.title}</span>
-          <span className="inline-flex h-4.5 shrink-0 items-center rounded-full bg-secondary px-1.5 text-[11px] font-semibold tabular-nums text-secondary-foreground">
-            {group.checks.length}
-          </span>
-        </button>
-        {action}
-      </div>
-      {open ? (
-        <ul id={listId} className="list-none divide-y divide-border border-t border-border">
-          {children}
-        </ul>
-      ) : null}
-    </section>
-  );
-}
-
 function CheckRow({
   check,
   selected,
@@ -278,7 +212,9 @@ function CheckRow({
 }) {
   const duration = checkDuration(check);
   const checkboxId = useId();
-  const detail = [check.workflow, check.description].filter(Boolean).join(" · ");
+  // A workflow named like its only job says nothing twice.
+  const workflow = check.workflow === check.name ? null : check.workflow;
+  const detail = [workflow, check.description].filter(Boolean).join(" · ");
   return (
     <li className="flex min-w-0 items-center gap-2 px-2.5 py-1.5">
       {selected === null ? null : (
@@ -323,13 +259,13 @@ function CheckRow({
         <UrlLink
           href={check.detailsUrl}
           className={cn(
-            "inline-flex h-6 shrink-0 items-center gap-1 rounded-md px-1.5 text-[11px] text-muted-foreground hover:bg-state-hover hover:text-foreground",
+            "inline-flex size-6 shrink-0 items-center justify-center rounded-md text-muted-foreground hover:bg-state-hover hover:text-foreground focus-visible:ring-1 focus-visible:ring-ring focus-visible:outline-none",
             CONTROL_HOVER_TRANSITION,
           )}
           aria-label={`Details for ${check.name}`}
+          title="Open the run's details"
         >
-          Details
-          <Icon name="ArrowUpRight" className="size-3" aria-hidden />
+          <Icon name="ArrowUpRight" className="size-3.5" aria-hidden />
         </UrlLink>
       ) : null}
     </li>
@@ -356,5 +292,15 @@ function ChecksSkeleton() {
         </div>
       ))}
     </output>
+  );
+}
+
+/** Kept in the file rail on wide panels, with an inline fallback when it is hidden. */
+export function PrChecks({ pr }: { pr: PullRequest }) {
+  return (
+    <section aria-label="Checks" data-cr-section="checks" className="min-w-0">
+      <h2 className="mb-2 text-xs font-semibold text-foreground">Checks</h2>
+      <ChecksList pr={pr} />
+    </section>
   );
 }

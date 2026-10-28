@@ -1,13 +1,15 @@
 import { createHash } from "node:crypto";
 import type { BbPluginApi } from "@get-bb/plugin-sdk";
 import { z } from "zod";
-import type {
-  ChangedFile,
-  ChangedFiles,
-  FileStatus,
-  LocalBranch,
-  LocalBranches,
+import {
+  type ChangedFile,
+  type ChangedFiles,
+  type FileStatus,
+  type LocalBranch,
+  type LocalBranches,
+  comparisonSchema,
 } from "../../shared/schema.ts";
+import type { Store } from "./store.ts";
 import { isGenerated, parseGitattributes } from "./generated.ts";
 
 /*
@@ -80,13 +82,14 @@ async function gitButlerEnabled(bb: BbPluginApi): Promise<boolean> {
 export async function loadLocalBranches(
   bb: BbPluginApi,
   signal?: AbortSignal,
+  scope?: { hostId: string; path?: string },
 ): Promise<LocalBranches> {
   let read: z.infer<typeof unpublished>;
   try {
     read = await bb.sdk.plugins.callRpc({
       pluginId: GITBUTLER_PLUGIN_ID,
-      method: "unpublishedBranches",
-      input: null,
+      method: scope ? "unpublishedBranchesAt" : "unpublishedBranches",
+      input: scope ?? null,
       outputSchema: unpublished,
       ...(signal ? { signal } : {}),
     });
@@ -157,9 +160,17 @@ export async function loadLocalChanges(
     outputSchema: patches,
   });
   const rules = parseGitattributes("");
+  const comparison = comparisonSchema.safeParse({
+    kind: "local",
+    hostId: range.hostId,
+    path: range.path,
+    base: range.base,
+    head: range.head,
+  });
   return {
     headRefOid: range.head,
     baseRefName: range.base,
+    comparison: comparison.success ? comparison.data : null,
     files: read.files.map((file): ChangedFile => {
       const patch = file.truncated ? null : hunks(file.patch);
       const { additions, deletions } = countLines(patch);
@@ -196,4 +207,17 @@ function countLines(patch: string | null): { additions: number; deletions: numbe
     else if (line.startsWith("-")) deletions++;
   }
   return { additions, deletions };
+}
+
+/** A locator speeds later reads; a cache-write failure must not hide a readable branch. */
+export async function rememberBranch(
+  bb: BbPluginApi,
+  store: Store,
+  branch: LocalBranch,
+): Promise<void> {
+  try {
+    await store.rememberBranch(branch);
+  } catch (error) {
+    bb.log.warn(`Could not remember branch location: ${String(error)}`);
+  }
 }

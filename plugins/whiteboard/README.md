@@ -85,10 +85,14 @@ sidebar.
 
 ## Settings
 
-| Setting      | Default | Effect                                                                                   |
-| ------------ | ------- | ---------------------------------------------------------------------------------------- |
-| Scratchpad   | off     | Shows the experimental scratchpad on Home. Changing it reloads the plugin's agent tools. |
-| Software Map | off     | Shows the experimental Software Map view in Whiteboards.                                 |
+| Setting      | Default | Effect                                                                                 |
+| ------------ | ------- | -------------------------------------------------------------------------------------- |
+| Scratchpad   | off     | Gives each BB thread its own scratchpad. Changing it reloads the plugin's agent tools. |
+| Software Map | off     | Shows the experimental Software Map view in Whiteboards.                               |
+
+The `scratchpad` alias resolves within the calling BB thread. Older shared
+content stays in a read-only archive on Whiteboard Home and is not copied
+into a thread's pad.
 
 ## Layout
 
@@ -124,6 +128,29 @@ These files have hand-edited (`edit`) rows in the vendoring map:
 - `review/src/review-api/http.ts`
 - `review/app/src/flow-graph.tsx`
 - `review/app/src/review-home-view.tsx`
+- `review/app/src/blocks.tsx`
+- `review/src/review-api/review-progress.ts`
+- `review/src/review-api/instructions.ts`
+- `local-vcs/src/blob-batch-reader.ts`
+- `local-vcs/src/index.ts`
+
+Backports retain the pinned baseline: upstream [#634](https://github.com/devdotfast/whiteboard/pull/634)
+resets a block's render error after an edit, [#637](https://github.com/devdotfast/whiteboard/pull/637)
+keeps flow layouts matched to their block and direction, and the source-resolution
+part of [#1232](https://github.com/devdotfast/whiteboard/pull/1232) resolves code
+references when a file exists on only one side. bb retains its existing progress
+flow and error messages; upstream telemetry changes are omitted. The host preserves
+read failures and per-item size-limit failures as errors across Git and jj, so only
+absent files can resolve as one-sided context. Flow updates keep the last consistent drawing mounted while
+the new layout loads, preserving the reader's viewport and inline height.
+
+The authoring and file-lens prompts adapt upstream's
+[October instructions](https://github.com/devdotfast/whiteboard/tree/07ae51800bfefb1f2f04ef8d4b367fe3a0160d9e/packages/review/instructions)
+to BB's existing tools and source schemas. They live under `instructions/`,
+with the component reference and edit-tool description, and are read through
+`instructionFiles`. Authoring and lens prompts pick up edits on the next call;
+tool descriptions apply after a plugin reload. The `/whiteboard` skill loads
+the authoring prompt. Scratchpad and trace guidance retain the embedded baseline.
 
 ## Deviations from upstream
 
@@ -134,8 +161,9 @@ These files have hand-edited (`edit`) rows in the vendoring map:
   - `review-api/store.ts`: `session_get` in an error
   - `review-api/document-text.ts`: `session_lens_edit`
   - `review-api/instructions.ts`: three `session_get_instructions({topic:` references
-  - Embedded instruction text adapts tool names at the bb boundary. The four
-    instruction `.md` files remain unchanged.
+  - Embedded scratchpad and trace text adapts tool names at the bb boundary.
+    The vendored instruction files retain the baseline for comparison;
+    authoring and file-lens guidance comes from `instructions/` instead.
 - **Settings pointers.** User-facing pointers to Desktop settings name the
   plugin settings in bb instead:
   - `review-api/http.ts`: "Turn it on in Review Desktop Settings." becomes
@@ -182,6 +210,9 @@ These files have hand-edited (`edit`) rows in the vendoring map:
     skips a candidate whose host is unavailable. When nothing matched and a
     host was unavailable, that host's error is thrown instead of the
     "No registered checkout" 404.
+  - `review-api/local-data.ts`: each worktree watch passes the repository's
+    Git common directory, so the host skips Git bookkeeping without guessing
+    from a root's contents.
 - **Status.** `whiteboard_status` reports bb's public app URL as `instanceId`
   (null when none is configured) and `home: null`. The server's loopback URL
   and data directory mean nothing on the agent's machine (`status.ts`).

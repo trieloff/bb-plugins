@@ -1,18 +1,27 @@
 import type { ReactNode } from "react";
 import { UrlLink, experimental_Icon as Icon, useBbNavigate } from "@get-bb/plugin-sdk/app";
 import type { PluginNavPanelProps } from "@get-bb/plugin-sdk/app";
-import { PluginQueryBoundary, pluginQueryClient } from "@bb-kit/core/rpc/query";
-import { parseBranchSubPath, parsePrSubPath, prKey, sameRef } from "../shared/schema.ts";
-import type { Inbox as InboxData, PrRoute, Status } from "../shared/schema.ts";
+import { QueryClientProvider } from "@tanstack/react-query";
+import { queryClient } from "./query.ts";
+import {
+  parseBranchSubPath,
+  parseSharedComparisonSubPath,
+  parsePrSubPath,
+  prKey,
+  sameRef,
+  sameAccount,
+} from "../shared/schema.ts";
+import type { Inbox as InboxData, PrRoute, Status, PullRequest } from "../shared/schema.ts";
 import { Button } from "./components/ui/button.tsx";
 import { TooltipProvider } from "./components/ui/tooltip.tsx";
 import { PANEL_PATH } from "./format.ts";
 import { Inbox, UnpublishedOnly } from "./inbox.tsx";
 import { LocalBranchView } from "./local-branch.tsx";
+import { SharedComparisonView } from "./shared-comparison.tsx";
 import { cn } from "./lib/utils.ts";
 import { Loading, Notice, RetryButton, errorText } from "./notice.tsx";
 import { PrView } from "./pr-view.tsx";
-import { rpc } from "./rpc.ts";
+import { queryKey, useRpcQuery } from "./rpc.ts";
 
 const SHELL = "flex h-full min-h-0 min-w-0 overflow-hidden bg-background text-xs text-foreground";
 const GH_INSTALL_URL = "https://cli.github.com";
@@ -21,22 +30,32 @@ const GH_INSTALL_URL = "https://cli.github.com";
 const STATUS_QUERY = { staleTime: 5 * 60_000 } as const;
 
 /**
- * The Code Review page. The URL is the state: `subPath` is empty when no pull
+ * The Review page. The URL is the state: `subPath` is empty when no pull
  * request is open, or names a pull request or an unpublished branch, and its
  * tab. The inbox lives in the page's Inbox tab, which reads the same URL.
  */
 export function CodeReviewPage({ subPath }: PluginNavPanelProps) {
   return (
-    <PluginQueryBoundary>
+    <QueryClientProvider client={queryClient}>
       <TooltipProvider delayDuration={400}>
         <Page subPath={subPath} />
       </TooltipProvider>
-    </PluginQueryBoundary>
+    </QueryClientProvider>
   );
 }
 
 function Page({ subPath }: { subPath: string }) {
-  const status = rpc.status.useQuery(STATUS_QUERY);
+  const status = useRpcQuery("status", null, STATUS_QUERY);
+  const comparison = parseSharedComparisonSubPath(subPath);
+  if (comparison)
+    return (
+      <section aria-label="Shared changes" className={cn(SHELL, "flex-col")}>
+        <SharedComparisonView
+          key={`${comparison.id}:${comparison.base}:${comparison.head}`}
+          range={comparison}
+        />
+      </section>
+    );
   const branch = parseBranchSubPath(subPath);
   // A local branch is read and reviewed without GitHub, so gh does not gate it.
   if (branch) {
@@ -46,13 +65,15 @@ function Page({ subPath }: { subPath: string }) {
       </section>
     );
   }
-  if (!status.data) {
+  const route = parsePrSubPath(subPath);
+  const cachedLogin = signedOut(status.data) ? undefined : cachedLoginFor(route);
+  if (!status.data && !cachedLogin) {
     return (
       <div className={cn(SHELL, "flex-col p-4")}>
         {status.isError ? (
           <Notice
             tone="error"
-            title="Code Review could not start"
+            title="Review could not start"
             action={<RetryButton onRetry={() => void status.refetch()} />}
           >
             {errorText(status.error)}
@@ -63,7 +84,7 @@ function Page({ subPath }: { subPath: string }) {
       </div>
     );
   }
-  if (!status.data.ok) {
+  if (status.data && !status.data.ok && !cachedLogin) {
     return (
       <div className={cn(SHELL, "items-center justify-center p-6")}>
         <GitHubUnavailable
@@ -75,8 +96,9 @@ function Page({ subPath }: { subPath: string }) {
     );
   }
 
-  const route = parsePrSubPath(subPath);
-  const account = route ? routeAccount(route, status.data.login) : null;
+  const account = route
+    ? routeAccount(route, status.data?.ok ? status.data.login : (cachedLogin ?? ""))
+    : null;
   return (
     <section aria-label="Pull request" className={cn(SHELL, "flex-col")}>
       {route && account ? (
@@ -97,6 +119,27 @@ function Page({ subPath }: { subPath: string }) {
   );
 }
 
+/** gh has no account at all, so nothing read as one may show, kept locally or not. */
+function signedOut(status: Status | undefined): boolean {
+  return status?.ok === false && status.reason === "unauthenticated";
+}
+
+/** A restored PR can open even when its inbox was evicted or GitHub is offline. */
+function cachedLoginFor(route: PrRoute | null): string | undefined {
+  const inbox = queryClient.getQueryData<InboxData>(queryKey("inbox"));
+  if (inbox?.accounts[0]) return inbox.accounts[0];
+  if (!route) return undefined;
+  return queryClient
+    .getQueriesData<PullRequest>({ queryKey: ["pullRequest"] })
+    .map(([, data]) => data)
+    .find(
+      (pr) =>
+        pr &&
+        sameRef(pr.ref, route.ref) &&
+        (!route.account || sameAccount(pr.account, route.account)),
+    )?.account;
+}
+
 /**
  * The account a pull request opens as: the one its URL names, else the
  * account whose inbox lists it, else gh's active account. A pasted link has
@@ -104,7 +147,7 @@ function Page({ subPath }: { subPath: string }) {
  */
 function routeAccount(route: PrRoute, active: string): string {
   if (route.account) return route.account;
-  const inbox = pluginQueryClient.getQueryData<InboxData>(rpc.inbox.queryKey());
+  const inbox = queryClient.getQueryData<InboxData>(queryKey("inbox"));
   const listed = inbox
     ? [...inbox.assigned, ...inbox.team, ...inbox.authored, ...inbox.pinned].find((pr) =>
         sameRef(pr.ref, route.ref),
@@ -116,17 +159,20 @@ function routeAccount(route: PrRoute, active: string): string {
 /** The Inbox tab in the page's right panel: the viewer's queues, once gh can answer. */
 export function InboxTab({ subPath }: PluginNavPanelProps) {
   return (
-    <PluginQueryBoundary>
+    <QueryClientProvider client={queryClient}>
       <TooltipProvider delayDuration={400}>
         <InboxTabBody subPath={subPath} />
       </TooltipProvider>
-    </PluginQueryBoundary>
+    </QueryClientProvider>
   );
 }
 
 function InboxTabBody({ subPath }: { subPath: string }) {
-  const status = rpc.status.useQuery(STATUS_QUERY);
-  if (status.data?.ok) {
+  const status = useRpcQuery("status", null, STATUS_QUERY);
+  if (
+    status.data?.ok ||
+    (!signedOut(status.data) && queryClient.getQueryData<InboxData>(queryKey("inbox")))
+  ) {
     return (
       <nav aria-label="Pull request inbox" className={cn(SHELL, "flex-col")}>
         <Inbox
@@ -170,9 +216,8 @@ const UNAVAILABLE: Record<
     title: "Install the GitHub CLI",
     detail: (
       <>
-        Code Review reads GitHub through <Command>gh</Command> on the machine running bb, and it is
-        not installed there. Install it, sign in with <Command>gh auth login</Command>, then try
-        again.
+        Review reads GitHub through <Command>gh</Command> on the machine running bb, and it is not
+        installed there. Install it, sign in with <Command>gh auth login</Command>, then try again.
       </>
     ),
   },
@@ -181,7 +226,7 @@ const UNAVAILABLE: Record<
     title: "Sign in to GitHub",
     detail: (
       <>
-        Code Review uses the account <Command>gh</Command> is signed in to. Run{" "}
+        Review uses the account <Command>gh</Command> is signed in to. Run{" "}
         <Command>gh auth login</Command> on the machine running bb, then try again.
       </>
     ),

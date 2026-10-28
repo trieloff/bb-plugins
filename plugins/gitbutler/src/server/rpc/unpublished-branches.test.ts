@@ -2,6 +2,7 @@ import { expect, test } from "bun:test";
 import type { BbPluginApi } from "@get-bb/plugin-sdk";
 import type { HostCall } from "../../../test/harness.ts";
 import type { UnpublishedBranch } from "../../shared/schema.ts";
+import { unpublishedBranchesAt } from "./unpublished-branches-at.ts";
 import { unpublishedBranches } from "./unpublished-branches.ts";
 
 const branch = (name: string): UnpublishedBranch => ({
@@ -26,9 +27,9 @@ function machines(answers: Record<string, unknown>) {
     sdk: {
       hosts: {
         list: async () => [
-          { id: "cardinal", name: "codex@cardinal", status: "connected" },
-          { id: "laptop", name: "Personal Mac", status: "connected" },
-          { id: "asleep", name: "Dev Mac", status: "disconnected" },
+          { id: "cardinal", name: "linux-builder", status: "connected" },
+          { id: "laptop", name: "Local Mac", status: "connected" },
+          { id: "asleep", name: "Build Mac", status: "disconnected" },
         ],
         get: async () => ({ status: "connected" }),
       },
@@ -63,8 +64,8 @@ function machines(answers: Record<string, unknown>) {
 test("asks every connected machine for its unpublished branches and names the machine", async () => {
   const { ctx, calls } = machines({ cardinal: { branches: [branch("scott/feature")] } });
 
-  expect(await unpublishedBranches.execute(ctx as never)).toEqual({
-    branches: [{ ...branch("scott/feature"), hostId: "cardinal", machine: "codex@cardinal" }],
+  expect(await unpublishedBranches(ctx as never)).toEqual({
+    branches: [{ ...branch("scott/feature"), hostId: "cardinal", machine: "linux-builder" }],
   });
   // The laptop failed and is left out; the sleeping machine is never asked.
   expect(calls).toEqual([
@@ -79,4 +80,22 @@ test("asks every connected machine for its unpublished branches and names the ma
       options: { hostId: "laptop", timeoutMs: 30_000 },
     },
   ]);
+});
+
+test("a scoped lookup contacts only the named host and preserves the checkout boundary", async () => {
+  const { ctx, calls } = machines({ cardinal: { branches: [branch("scott/feature")] } });
+  await unpublishedBranchesAt(ctx as never, { hostId: "cardinal", path: "/work/app" });
+  expect(calls).toEqual([
+    {
+      method: "unpublishedBranches",
+      input: { paths: ["/work/app", "/work/env-1"], path: "/work/app" },
+      options: { hostId: "cardinal", timeoutMs: 30_000 },
+    },
+  ]);
+  await expect(unpublishedBranchesAt(ctx as never, { hostId: "laptop" })).rejects.toThrow(
+    "not answering",
+  );
+  await expect(unpublishedBranchesAt(ctx as never, { hostId: "asleep" })).rejects.toThrow(
+    "offline",
+  );
 });

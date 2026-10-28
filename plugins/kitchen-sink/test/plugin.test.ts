@@ -18,7 +18,14 @@ test("the plugin loads against the fake host and registers every mention provide
   const { bb, harness } = createFakePluginHost({ pluginId: "kitchen-sink" });
   await plugin(bb);
 
-  expect(harness.registrations.rpcMethods).toEqual(["renderEmbed"]);
+  expect(harness.registrations.rpcMethods).toEqual([
+    "renderEmbed",
+    "projectScripts",
+    "saveProjectScript",
+    "askAgent",
+    "exportUnityClaims",
+    "getRpivTodos",
+  ]);
   expect(
     harness.registrations.experimental_publishedRpcMethods.map((entry) => [
       entry.method,
@@ -28,8 +35,23 @@ test("the plugin loads against the fake host and registers every mention provide
   ).toEqual([
     [
       "renderEmbed",
-      "Smart Embed citations.",
+      "Smart Embed citations and thread details actions.",
       "Render a Smart Embed: a source citation, a recorded turn or commit diff, or a saved patch.",
+    ],
+    [
+      "projectScripts",
+      "Smart Embed citations and thread details actions.",
+      "List the project scripts the thread details card runs.",
+    ],
+    [
+      "saveProjectScript",
+      "Smart Embed citations and thread details actions.",
+      "Add, replace, or delete one project script the thread details card runs.",
+    ],
+    [
+      "askAgent",
+      "Smart Embed citations and thread details actions.",
+      "Ask a thread's agent to commit, push, or open its pull request.",
     ],
   ]);
   expect(harness.registrations.mentionProviders.map((provider) => provider.id)).toEqual(
@@ -51,7 +73,14 @@ test("the manifest declares the skills root that holds every composer command", 
 
 test("each skill directory carries a SKILL.md whose frontmatter name matches the directory", async () => {
   const directories = (await readdir(skillsRoot)).sort();
-  expect(directories).toEqual(["ship-it", "smart-embeds", "subthread", "sync", "test-remotely"]);
+  expect(directories).toEqual([
+    "project-scripts",
+    "ship-it",
+    "smart-embeds",
+    "subthread",
+    "sync",
+    "test-remotely",
+  ]);
   for (const directory of directories) {
     const path = join(skillsRoot, directory, "SKILL.md");
     expect((await stat(path)).isFile()).toBe(true);
@@ -116,10 +145,43 @@ test("publishes a workspace-changed signal when a thread settles, fails, or goes
   await harness.emitThreadEvent("thread.deleted", { thread });
   await harness.emitThreadEvent("thread.active", { thread });
 
-  expect(harness.realtimeSignals).toEqual([
-    { channel: WORKSPACE_CHANGED_CHANNEL, payload: { threadId: "thread-9", reason: "idle" } },
-    { channel: WORKSPACE_CHANGED_CHANNEL, payload: { threadId: "thread-9", reason: "failed" } },
-    { channel: WORKSPACE_CHANGED_CHANNEL, payload: { threadId: "thread-9", reason: "archived" } },
-    { channel: WORKSPACE_CHANGED_CHANNEL, payload: { threadId: "thread-9", reason: "deleted" } },
+  expect(
+    harness.realtimeSignals.filter((entry) => entry.channel === WORKSPACE_CHANGED_CHANNEL),
+  ).toEqual([
+    {
+      channel: WORKSPACE_CHANGED_CHANNEL,
+      payload: { threadId: "thread-9", parentThreadId: null, reason: "idle" },
+    },
+    {
+      channel: WORKSPACE_CHANGED_CHANNEL,
+      payload: { threadId: "thread-9", parentThreadId: null, reason: "failed" },
+    },
+    {
+      channel: WORKSPACE_CHANGED_CHANNEL,
+      payload: { threadId: "thread-9", parentThreadId: null, reason: "archived" },
+    },
+    {
+      channel: WORKSPACE_CHANGED_CHANNEL,
+      payload: { threadId: "thread-9", parentThreadId: null, reason: "deleted" },
+    },
+  ]);
+});
+
+test("subthread completion still refreshes embeds and carries its parent ID", async () => {
+  const { bb, harness } = createFakePluginHost({ pluginId: "kitchen-sink" });
+  await plugin(bb);
+  const thread = makeThreadResponse({ id: "child", parentThreadId: "parent" });
+  await harness.emitThreadEvent("thread.idle", { thread, lastAssistantText: null });
+  expect(
+    harness.realtimeSignals.filter((entry) => entry.channel === WORKSPACE_CHANGED_CHANNEL),
+  ).toEqual([
+    {
+      channel: WORKSPACE_CHANGED_CHANNEL,
+      payload: {
+        threadId: "child",
+        parentThreadId: "parent",
+        reason: "idle",
+      },
+    },
   ]);
 });

@@ -2,15 +2,20 @@ import { defineRpcContract } from "@get-bb/plugin-sdk";
 import { z } from "zod";
 import {
   baseHistorySchema,
+  blobDescriptorSchema,
+  blobObjectSchema,
+  blobPathSchema,
   branchNameSchema,
-  butActionResultSchema,
   butActionSchema,
+  hostButActionResponseSchema,
   commitIdSchema,
+  checkoutIdentitySchema,
   environmentPathSchema,
   hostCheckoutSchema,
   hostUnpublishedBranchesSchema,
   hostWorkspaceSchema,
   oplogSchema,
+  observedCheckoutSchema,
   originSchema,
   parkedBranchesSchema,
   patchesSchema,
@@ -27,14 +32,28 @@ import {
 const target = z.object({
   environmentPath: environmentPathSchema,
   repositoryKey: repositoryKeySchema.optional(),
+  /** The server's current known paths and main origin, never supplied by the browser. */
+  checkout: z
+    .object({ paths: z.array(environmentPathSchema).max(100_000), origin: originSchema })
+    .strict()
+    .optional(),
 });
+
+/** How long the host may spend fetching a Git LFS object a chunk names. */
+export const LFS_DOWNLOAD_MS = 120_000;
+/** A chunk's call allows that download, plus the read. */
+export const BLOB_CHUNK_TIMEOUT_MS = LFS_DOWNLOAD_MS + 15_000;
 
 export const gitbutlerHostContract = defineRpcContract({
   repositories: {
-    input: z.object({ environmentPath: environmentPathSchema }).strict(),
+    input: target.strict(),
     output: repositoriesSchema,
   },
   repository: { input: target.strict(), output: resolvedRepositorySchema },
+  checkoutIdentity: {
+    input: target.strict(),
+    output: z.object({ key: z.string(), identity: checkoutIdentitySchema }).strict(),
+  },
   workspace: { input: target.strict(), output: hostWorkspaceSchema },
   baseHistory: {
     input: target
@@ -50,9 +69,51 @@ export const gitbutlerHostContract = defineRpcContract({
     input: target.extend({ source: z.union([patchSourceSchema, rangeSourceSchema]) }).strict(),
     output: patchesSchema,
   },
+  /** What each path holds at its commit, in a workspace among `within`. */
+  blobs: {
+    input: target
+      .extend({
+        within: z.array(z.string()),
+        items: z
+          .array(z.object({ rev: commitIdSchema, path: blobPathSchema }).strict())
+          .min(1)
+          .max(8),
+      })
+      .strict(),
+    output: z.object({ items: z.array(blobDescriptorSchema) }).strict(),
+  },
+  /** One range of a blob or LFS object, base64. LFS objects download into the checkout's store first. */
+  blobChunk: {
+    input: target
+      .extend({
+        within: z.array(z.string()),
+        object: blobObjectSchema,
+        offset: z.number().int().nonnegative(),
+        length: z
+          .number()
+          .int()
+          .min(1)
+          .max(4 * 1024 * 1024),
+      })
+      .strict(),
+    output: z.object({ size: z.number().int().nonnegative(), content: z.string() }).strict(),
+  },
   butAction: {
-    input: target.extend({ action: butActionSchema }).strict(),
-    output: butActionResultSchema,
+    input: target
+      .extend({
+        action: butActionSchema,
+        observed: observedCheckoutSchema.optional(),
+        /** Where the server last saw the checkout. The write is refused anywhere else. */
+        expectedCheckout: checkoutIdentitySchema.pick({ path: true, commonDir: true }).optional(),
+      })
+      .strict(),
+    output: hostButActionResponseSchema,
+  },
+  prepareCheckoutChild: {
+    input: target
+      .extend({ observed: observedCheckoutSchema, kind: z.enum(["review", "conflicts"]) })
+      .strict(),
+    output: checkoutIdentitySchema,
   },
   reviewUrl: {
     input: target.extend({ branch: branchNameSchema }).strict(),
@@ -63,9 +124,9 @@ export const gitbutlerHostContract = defineRpcContract({
   parkedBranches: { input: target.strict(), output: parkedBranchesSchema },
   origin: { input: target.strict(), output: repositoryOriginSchema },
   /**
-   * The GitButler workspaces among `paths` whose origin is `origin`. The
-   * paths are every checkout bb knows on this machine, so most are other
-   * repositories and drop out.
+   * Matching-origin checkouts among bb's known paths and their registered
+   * linked worktrees. GitButler workspaces retain their stacks; other named
+   * Git checkouts expose only a read-only branch and latest commit.
    */
   checkouts: {
     input: z
@@ -75,7 +136,29 @@ export const gitbutlerHostContract = defineRpcContract({
   },
   /** The unpublished branches of every GitButler workspace among `paths`, whatever its origin. */
   unpublishedBranches: {
-    input: z.object({ paths: z.array(environmentPathSchema).max(100_000) }).strict(),
+    input: z
+      .object({
+        paths: z.array(environmentPathSchema).max(100_000),
+        path: environmentPathSchema.optional(),
+      })
+      .strict(),
     output: hostUnpublishedBranchesSchema,
   },
 });
+
+/**
+ * What the host says unasked. A repository a panel read lately is watched,
+ * and `repositoryChanged` names the viewed checkouts whose board a change on
+ * disk may have moved: all of them for a ref or GitButler's own state, one
+ * for its own HEAD or index.
+ */
+export const gitbutlerHostSignals = {
+  repositoryChanged: {
+    payload: z
+      .object({
+        commonDir: environmentPathSchema,
+        checkouts: z.array(environmentPathSchema).max(1_000),
+      })
+      .strict(),
+  },
+} as const;

@@ -2,19 +2,27 @@ import { useState } from "react";
 import { experimental_Icon as Icon } from "@get-bb/plugin-sdk/app";
 import type { ParkedBranch } from "../shared/schema.ts";
 import { AskAgentButton } from "./ask-agent.tsx";
+import { useBoardWorkspace } from "./board-context.tsx";
 import type { WorkspaceTarget } from "./branch-actions.tsx";
 import { Count } from "./file-list.tsx";
 import { cn } from "./lib/utils.ts";
-import { rpc } from "./rpc.ts";
+import { useRpcQuery } from "./rpc.ts";
+import { storedAnswer } from "./stored-queries.ts";
 import { When } from "./when.tsx";
 
-/** How often the parked list is read again. A branch is parked or applied rarely. */
-const PARKED_POLL_MS = 60_000;
+/**
+ * How long the parked list is trusted. A branch is parked or applied
+ * rarely, and any change to the repository, a write, or an agent's turn
+ * reads it again. The slow poll catches a change made while the host's
+ * watch was down, which the next watch takes as its baseline.
+ */
+const PARKED_FRESH_MS = 5 * 60_000;
 
 function ParkedRow({ branch }: { branch: ParkedBranch }) {
+  const native = useBoardWorkspace()?.checkoutIdentity?.kind === "git";
   return (
-    <li className="flex min-w-0 items-center gap-2 px-2.5 py-1.5">
-      <span className="flex min-w-0 flex-1 flex-col">
+    <li className="flex min-w-0 items-center gap-2 px-3 py-2">
+      <span className="flex min-w-0 flex-1 flex-col gap-0.5">
         <span className="truncate font-medium" title={branch.name} translate="no">
           {branch.name}
         </span>
@@ -30,10 +38,12 @@ function ParkedRow({ branch }: { branch: ParkedBranch }) {
           className="shrink-0 text-[11px] tabular-nums text-muted-foreground"
         />
       ) : null}
-      <AskAgentButton
-        text={`Apply branch ${branch.name} to the workspace with but.`}
-        label={`Ask agent to apply ${branch.name}`}
-      />
+      {!native ? (
+        <AskAgentButton
+          text={`Apply branch ${branch.name} to the workspace with but.`}
+          label={`Ask agent to apply ${branch.name}`}
+        />
+      ) : null}
     </li>
   );
 }
@@ -44,9 +54,10 @@ function ParkedRow({ branch }: { branch: ParkedBranch }) {
  * rewrites the workspace, so a row asks the agent to instead.
  */
 export function ParkedBranches({ target }: { target: WorkspaceTarget }) {
-  const parked = rpc.parkedBranches.useQuery(target, {
-    staleTime: PARKED_POLL_MS,
-    refetchInterval: PARKED_POLL_MS,
+  const parked = useRpcQuery("parkedBranches", target, {
+    ...storedAnswer("parkedBranches", target),
+    staleTime: PARKED_FRESH_MS,
+    refetchInterval: PARKED_FRESH_MS,
   });
   const [open, setOpen] = useState(false);
   // Nothing while loading or after a failure too: the list is context the
@@ -60,7 +71,7 @@ export function ParkedBranches({ target }: { target: WorkspaceTarget }) {
     >
       <button
         type="button"
-        className="flex h-9 w-full min-w-0 cursor-pointer items-center gap-2 px-2.5 text-start focus-visible:-outline-offset-2"
+        className="flex min-h-10 w-full min-w-0 cursor-pointer items-center gap-2 px-3 py-2 text-start transition-colors duration-150 hover:bg-muted/40 focus-visible:-outline-offset-2 motion-reduce:transition-none"
         onClick={() => setOpen((current) => !current)}
         aria-expanded={open}
       >

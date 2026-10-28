@@ -1,5 +1,5 @@
 import { memo, useEffect, useId, useMemo, useRef, useState } from "react";
-import type { RefObject } from "react";
+import type { ReactNode, RefObject } from "react";
 import {
   UrlLink,
   experimental_Icon as Icon,
@@ -7,9 +7,12 @@ import {
 } from "@get-bb/plugin-sdk/app";
 import { FileDiff, useStableCallback } from "@pierre/diffs/react";
 import type { FileDiffMetadata, SelectedLineRange } from "@pierre/diffs/react";
+import { lfsFromPatch } from "../shared/lfs.ts";
+import { type Preview, previewOf } from "../shared/previews.ts";
 import { sameRevision } from "../shared/schema.ts";
 import type {
   ChangedFile,
+  Comparison,
   DiffRevision,
   DiffSide,
   FileStatus,
@@ -21,7 +24,7 @@ import { Button } from "./components/ui/button.tsx";
 import { CONTROL_HOVER_TRANSITION } from "./components/ui/motion.ts";
 import { ReviewMark } from "./bb-review.tsx";
 import { FindingCard } from "./finding.tsx";
-import { plural } from "./format.ts";
+import { formatBytes, plural } from "./format.ts";
 import { cn } from "./lib/utils.ts";
 import {
   commentTarget,
@@ -37,6 +40,8 @@ import {
 } from "./patch.ts";
 import type { Annotation, AnnotationData, CommentTarget, DiffLines } from "./patch.ts";
 import { NewCommentForm } from "./comment-form.tsx";
+import { Segmented } from "./previews/common.tsx";
+import { FilePreview } from "./previews/file-preview.tsx";
 import { ReviewThreadView } from "./review-thread.tsx";
 import { Chip } from "./status.tsx";
 
@@ -123,29 +128,43 @@ function useGithubFileUrl(prUrl: string | null, path: string): string | null {
   return url;
 }
 
+type View = "preview" | "diff";
+const VIEWS: readonly { value: View; label: string }[] = [
+  { value: "preview", label: "Preview" },
+  { value: "diff", label: "Diff" },
+];
+
 function FileHeader({
   file,
   open,
   bodyId,
   threadCount,
   githubUrl,
-  onToggle,
   onViewedChange,
+  reviewLabel,
+  view,
+  onView,
+  lfs,
 }: {
   file: ChangedFile;
   open: boolean;
   bodyId: string;
   threadCount: number;
   githubUrl: string | null;
-  onToggle: () => void;
-  /** Null where there is no Viewed mark to set: an unpublished branch. */
+  /** Null until review marks are available. */
   onViewedChange: ((viewed: boolean) => void) | null;
+  reviewLabel: string;
+  /** The body's view, when the file has both a preview and a text diff. */
+  view: View | null;
+  onView: (view: View) => void;
+  /** The Git LFS object sizes a pointer diff names, before and after. */
+  lfs: { base: number | null; head: number | null } | null;
 }) {
   const status = STATUS_LOOK[file.status];
   const shown = file.previousPath ? `${file.previousPath} → ${file.path}` : file.path;
   const viewed = file.viewed === "viewed";
   return (
-    // Sticky inside the tab's scroll area, so the path and its Viewed box stay
+    // Sticky inside the tab's scroll area, so the path and review toggle stay
     // in reach down a long diff.
     <div
       className={cn(
@@ -155,23 +174,38 @@ function FileHeader({
         open && "border-b border-border",
       )}
     >
-      <button
-        type="button"
-        className={ICON_BUTTON}
-        aria-label={`${open ? "Collapse" : "Expand"} ${file.path}`}
-        aria-expanded={open}
-        aria-controls={bodyId}
-        onClick={onToggle}
+      <label
+        className={cn(
+          ICON_BUTTON,
+          "relative has-[:focus-visible]:ring-1 has-[:focus-visible]:ring-ring has-[:disabled]:cursor-not-allowed has-[:disabled]:opacity-50",
+        )}
+        title={
+          onViewedChange
+            ? `${viewed ? "Unmark" : "Mark"} ${file.path} as ${reviewLabel.toLowerCase()}`
+            : "Review progress unavailable"
+        }
       >
+        <input
+          type="checkbox"
+          className="peer size-4 cursor-pointer appearance-none rounded-[3px] border border-muted-foreground/60 bg-background outline-none checked:border-primary checked:bg-primary"
+          checked={viewed}
+          aria-controls={bodyId}
+          aria-describedby={`${bodyId}-visibility`}
+          disabled={!onViewedChange}
+          onChange={(event) => onViewedChange?.(event.target.checked)}
+        />
         <Icon
-          name="ChevronRight"
-          className={cn(
-            "size-3.5 transition-transform duration-150 motion-reduce:transition-none",
-            open && "rotate-90",
-          )}
+          name="Check"
+          className="pointer-events-none absolute size-3 text-primary-foreground opacity-0 peer-checked:opacity-100"
           aria-hidden
         />
-      </button>
+        <span id={`${bodyId}-visibility`} hidden>
+          {open ? "Diff expanded" : "Diff collapsed"}
+        </span>
+        <span className="sr-only">
+          {reviewLabel} {file.path}
+        </span>
+      </label>
       <h3 className="flex min-w-0 flex-1 items-center gap-2">
         {/* `dir=rtl` keeps a long path's file name in view. The LRM stops a
             leading dot from being reordered. */}
@@ -194,7 +228,18 @@ function FileHeader({
             Changed
           </Chip>
         ) : null}
+        {lfs ? (
+          <Chip
+            tone="text-muted-foreground"
+            title={`Stored with Git LFS: ${lfs.base === null ? "new" : formatBytes(lfs.base)} → ${lfs.head === null ? "deleted" : formatBytes(lfs.head)}`}
+          >
+            LFS
+          </Chip>
+        ) : null}
       </h3>
+      {open && view ? (
+        <Segmented label={`Show ${file.path} as`} options={VIEWS} value={view} onChange={onView} />
+      ) : null}
       <span className="flex shrink-0 items-center gap-2 text-[11px] tabular-nums">
         {threadCount > 0 ? (
           <span
@@ -214,35 +259,6 @@ function FileHeader({
           </span>
         </span>
       </span>
-      {/* A bordered pill with its own box, as in Pierre's diff header. Checked,
-          it takes the accent, so the files left to read stand out down the list. */}
-      {onViewedChange ? (
-        <label
-          className={cn(
-            "inline-flex h-6 shrink-0 cursor-pointer items-center gap-1.5 rounded-md border px-1.5 text-xs select-none has-[:focus-visible]:ring-1 has-[:focus-visible]:ring-ring",
-            viewed
-              ? "border-primary/40 bg-primary/10 text-foreground"
-              : "border-border text-muted-foreground hover:bg-state-hover hover:text-foreground",
-            CONTROL_HOVER_TRANSITION,
-          )}
-        >
-          <span className="relative grid size-3.5 shrink-0 place-items-center">
-            <input
-              type="checkbox"
-              className="peer size-3.5 cursor-pointer appearance-none rounded-[3px] border border-muted-foreground/60 bg-background outline-none checked:border-primary checked:bg-primary"
-              checked={viewed}
-              onChange={(event) => onViewedChange(event.target.checked)}
-            />
-            <Icon
-              name="Check"
-              className="pointer-events-none absolute size-2.5 text-primary-foreground opacity-0 peer-checked:opacity-100"
-              aria-hidden
-            />
-          </span>
-          Viewed
-          <span className="sr-only"> {file.path}</span>
-        </label>
-      ) : null}
       {githubUrl ? (
         <UrlLink
           href={githubUrl}
@@ -578,6 +594,23 @@ function Diff({
  * threads, findings off the diff), then the diff. Parsed only while open, so
  * a folded card costs nothing.
  */
+/** A preview mounts once its card nears the viewport, as a diff does. */
+function NearView({ children }: { children: ReactNode }) {
+  const box = useRef<HTMLDivElement>(null);
+  const near = useNearView(box);
+  return <div ref={box}>{near ? children : <div aria-hidden className="h-40" />}</div>;
+}
+
+/** What the card can show besides text, and whether it shows that first. */
+function previewFor(file: ChangedFile, comparison: Comparison | null) {
+  if (!comparison) return null;
+  const preview = previewOf(file.path);
+  const lfs = lfsFromPatch(file.patch);
+  // A file with no text diff still has sizes and downloads to show.
+  if (!preview && !lfs && file.patch) return null;
+  return { comparison, preview, lfs };
+}
+
 function FileBody({
   pr,
   file,
@@ -588,6 +621,9 @@ function FileBody({
   diffStyle,
   focus,
   githubUrl,
+  preview,
+  view,
+  onView,
 }: {
   pr: PullRequest | null;
   file: ChangedFile;
@@ -598,6 +634,9 @@ function FileBody({
   diffStyle: DiffStyle;
   focus: { line: number; side: DiffSide } | null;
   githubUrl: string | null;
+  preview: { comparison: Comparison; preview: Preview | null } | null;
+  view: View;
+  onView: (view: View) => void;
 }) {
   const parsed = useMemo(() => parseFilePatch(file), [file]);
   const lines = useMemo(() => (parsed ? diffLines(parsed) : NO_LINES), [parsed]);
@@ -610,7 +649,7 @@ function FileBody({
     [placedThreads, placedFindings],
   );
 
-  if (!parsed) {
+  if (!parsed || (preview && view === "preview")) {
     return (
       <>
         {/* With no diff, no thread has a row, so every one is listed. */}
@@ -622,7 +661,17 @@ function FileBody({
           findingsStale={findingsStale}
           revision={revision}
         />
-        <NoDiff file={file} githubUrl={githubUrl} />
+        {preview ? (
+          <NearView>
+            <FilePreview
+              comparison={preview.comparison}
+              file={file}
+              preview={preview.preview}
+              onShowText={parsed ? () => onView("diff") : null}
+            />
+          </NearView>
+        ) : null}
+        {!parsed && !preview?.preview ? <NoDiff file={file} githubUrl={githubUrl} /> : null}
       </>
     );
   }
@@ -691,9 +740,13 @@ export const DiffFile = memo(function DiffFile({
   focus,
   onOpenChange,
   onViewedChange,
+  reviewLabel = "Viewed",
+  comparison = null,
 }: {
   pr: PullRequest | null;
   file: ChangedFile;
+  /** Where whole files are read for previews. Null shows text diffs only. */
+  comparison?: Comparison | null;
   /** The head these patches belong to. New comments are counted against it. */
   headRefOid: string;
   /** The base these patches compare against. A retarget changes it without a new head. */
@@ -708,11 +761,22 @@ export const DiffFile = memo(function DiffFile({
   focus: { line: number; side: DiffSide } | null;
   onOpenChange: (path: string, open: boolean) => void;
   onViewedChange: ((file: ChangedFile, viewed: boolean) => void) | null;
+  reviewLabel?: string;
 }) {
   const bodyId = useId();
   const githubUrl = useGithubFileUrl(pr?.url ?? null, file.path);
   const folded = !open && startsFolded(file);
   const revision = useMemo(() => ({ headRefOid, baseRefName }), [headRefOid, baseRefName]);
+  const preview = useMemo(() => previewFor(file, comparison), [file, comparison]);
+  const [chosen, setChosen] = useState<View>("preview");
+  // A line asked for (a finding, a thread) is on the text diff.
+  useEffect(() => {
+    if (focus && file.patch) setChosen("diff");
+  }, [focus, file.patch]);
+  const view: View = preview ? chosen : "diff";
+  const lfs = preview?.lfs
+    ? { base: preview.lfs.base?.size ?? null, head: preview.lfs.head?.size ?? null }
+    : null;
 
   return (
     // Clipped, not hidden: hidden overflow would make the card the sticky
@@ -729,8 +793,11 @@ export const DiffFile = memo(function DiffFile({
         bodyId={bodyId}
         threadCount={threads.length}
         githubUrl={githubUrl}
-        onToggle={() => onOpenChange(file.path, !open)}
+        reviewLabel={reviewLabel}
         onViewedChange={onViewedChange ? (viewed) => onViewedChange(file, viewed) : null}
+        view={preview && file.patch ? view : null}
+        onView={setChosen}
+        lfs={lfs}
       />
       {folded ? <FoldedDiffHint file={file} onShow={() => onOpenChange(file.path, true)} /> : null}
       <div id={bodyId} hidden={!open}>
@@ -745,6 +812,9 @@ export const DiffFile = memo(function DiffFile({
             diffStyle={diffStyle}
             focus={focus}
             githubUrl={githubUrl}
+            preview={preview}
+            view={view}
+            onView={setChosen}
           />
         ) : null}
       </div>

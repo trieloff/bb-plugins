@@ -1,7 +1,7 @@
 import "../../test/dom.ts";
 import { beforeEach, expect, test } from "bun:test";
 import type { ComponentType } from "react";
-import { pluginQueryClient } from "@bb-kit/core/rpc/query";
+import { queryClient } from "./query.ts";
 import { pullRequest } from "../../test/app-fixtures.ts";
 import { AGENT_ACTIVITY_CHANNEL } from "../shared/schema.ts";
 import type {
@@ -17,23 +17,23 @@ import type {
 const { fireEvent, waitFor, within } = await import("@testing-library/react");
 const { installTestPluginRuntime, renderSlot } = await import("@get-bb/plugin-sdk/testing/app");
 installTestPluginRuntime();
-const { PluginQueryBoundary } = await import("@bb-kit/core/rpc/query");
-const { ChecksTab } = await import("./checks.tsx");
+const { QueryClientProvider } = await import("@tanstack/react-query");
+const { ChecksList } = await import("./checks.tsx");
 const { FindingsCard, LinkedThreads, ReviewWithBbButton } = await import("./bb-review.tsx");
 const { FindingCard } = await import("./finding.tsx");
 const { SubmitReviewButton } = await import("./submit-review.tsx");
-const { rpc: pluginRpc } = await import("./rpc.ts");
+const { queryKey, useRpcQuery } = await import("./rpc.ts");
 
-beforeEach(() => pluginQueryClient.clear());
+beforeEach(() => queryClient.clear());
 
 type Handlers = Record<string, (input: never) => unknown>;
 
 /** Mounts one of the pull request's parts the way the page does: inside the plugin's query cache. */
 function mount(Part: ComponentType<{ pr: PullRequest }>, rpc: Handlers) {
   const Bounded = (props: { pr: PullRequest }) => (
-    <PluginQueryBoundary>
+    <QueryClientProvider client={queryClient}>
       <Part {...props} />
-    </PluginQueryBoundary>
+    </QueryClientProvider>
   );
   return renderSlot({ component: Bounded }, { pr }, { rpc: rpc as never });
 }
@@ -44,10 +44,7 @@ function mount(Part: ComponentType<{ pr: PullRequest }>, rpc: Handlers) {
  */
 function live(Part: ComponentType<{ pr: PullRequest }>, options: { staleTime?: number } = {}) {
   return function Live({ pr: first }: { pr: PullRequest }) {
-    const read = pluginRpc.pullRequest.useQuery(
-      { account: first.account, ref: first.ref },
-      options,
-    );
+    const read = useRpcQuery("pullRequest", { account: first.account, ref: first.ref }, options);
     return read.data ? <Part pr={read.data} /> : null;
   };
 }
@@ -64,8 +61,8 @@ function gone(query: () => HTMLElement | null) {
 }
 
 function readPullRequestAgain() {
-  return pluginQueryClient.invalidateQueries({
-    queryKey: pluginRpc.pullRequest.queryKey({
+  return queryClient.invalidateQueries({
+    queryKey: queryKey("pullRequest", {
       account: pullRequest.account,
       ref: pullRequest.ref,
     }),
@@ -155,34 +152,49 @@ function reviewed(findings: Finding[], headRefOid = HEAD, baseRefName = BASE): A
 
 // ── Checks ───────────────────────────────────────────────────────────────
 
-test("checks are grouped worst first, and skipped ones stay folded away", async () => {
-  const slot = mount(ChecksTab, { checks: () => checks });
+test("checks are sorted worst first in one expanded list", async () => {
+  const slot = mount(ChecksList, { checks: () => checks });
   await slot.findByText("test");
-
-  const sections = slot.getAllByRole("region").map((section) => section.getAttribute("aria-label"));
-  expect(sections).toEqual(["Failing", "In progress", "Passed", "Skipped, neutral, or cancelled"]);
-  const failing = within(slot.getByRole("region", { name: "Failing" }));
-  expect(failing.getByText("CI · Process completed with exit code 1.")).toBeTruthy();
-  expect(failing.getByText("2m 05s")).toBeTruthy();
-  expect(failing.getByRole("link", { name: "Details for test" }).getAttribute("href")).toBe(
-    "https://github.com/acme/api/actions/runs/1/job/1",
-  );
-  expect(slot.queryByText("deploy-preview")).toBeNull();
-
-  fireEvent.click(slot.getByRole("button", { name: /Skipped, neutral, or cancelled/ }));
+  expect(slot.getAllByRole("list")).toHaveLength(1);
+  expect(slot.queryAllByRole("button", { expanded: false })).toHaveLength(0);
+  expect(slot.getByText("CI · Process completed with exit code 1.")).toBeTruthy();
+  expect(slot.getByText("2m 05s")).toBeTruthy();
   expect(slot.getByText("deploy-preview")).toBeTruthy();
+  const rows = within(slot.getByRole("list")).getAllByRole("listitem");
+  expect(rows[0]!.textContent).toContain("test");
   slot.lifecycle.unmount();
 });
 
 test("a commit with no checks says so", async () => {
-  const slot = mount(ChecksTab, { checks: () => ({ headRefOid: HEAD, state: null, checks: [] }) });
+  const slot = mount(ChecksList, { checks: () => ({ headRefOid: HEAD, state: null, checks: [] }) });
   expect(await slot.findByText("No checks reported for this commit")).toBeTruthy();
+  slot.lifecycle.unmount();
+});
+
+test("a background poll leaves the checks where they are: the page header reports syncing", async () => {
+  let release!: () => void;
+  let slow = false;
+  const slot = mount(ChecksList, {
+    checks: () =>
+      slow
+        ? new Promise((resolve) => {
+            release = () => resolve(checks);
+          })
+        : checks,
+  });
+  await slot.findByText("test");
+  slow = true;
+  const poll = queryClient.refetchQueries();
+  await waitFor(() => expect(release).toBeDefined());
+  expect(slot.queryByText("Syncing with GitHub…")).toBeNull();
+  release();
+  await poll;
   slot.lifecycle.unmount();
 });
 
 test("a failed background read keeps the checks and the selection, and says so", async () => {
   let failing = false;
-  const slot = mount(ChecksTab, {
+  const slot = mount(ChecksList, {
     checks: () => {
       if (failing) throw new Error("API rate limit exceeded");
       return checks;
@@ -192,7 +204,7 @@ test("a failed background read keeps the checks and the selection, and says so",
   fireEvent.click(slot.getByRole("checkbox", { name: "Include test in the fix" }));
 
   failing = true;
-  await pluginQueryClient.refetchQueries();
+  await queryClient.refetchQueries();
   expect(await slot.findByText(/^Could not load the latest checks: /)).toBeTruthy();
   expect(slot.getByText("test")).toBeTruthy();
   const boxes = slot.getAllByRole("checkbox") as HTMLInputElement[];
@@ -207,7 +219,7 @@ test("checks are read again as soon as the pull request moves to a new head", as
     state: "success",
     checks: [check("run:9", "build-before-push", "success")],
   };
-  const slot = mount(live(ChecksTab), {
+  const slot = mount(live(ChecksList), {
     pullRequest: () => ({ ...pr, headRefOid: head }),
     checks: () => (head === OLD_HEAD ? before : checks),
   });
@@ -231,7 +243,7 @@ test("Fix opens a composer seeded with the prompt for the selected failures", as
     startFix: () => ({ threadId: "thread-fix" }),
     agentActivity: () => noActivity,
   };
-  const slot = mount(ChecksTab, rpc);
+  const slot = mount(ChecksList, rpc);
   await slot.findByText("test");
 
   const boxes = slot.getAllByRole("checkbox") as HTMLInputElement[];
@@ -284,7 +296,7 @@ test("a prompt that cannot be built says why and can be asked for again", async 
       throw new Error("Those checks are no longer on the latest commit. Refresh and try again.");
     },
   };
-  const slot = mount(ChecksTab, rpc);
+  const slot = mount(ChecksList, rpc);
   await slot.findByText("test");
   fireEvent.click(slot.getByRole("button", { name: "Fix 2 checks" }));
 
@@ -365,28 +377,10 @@ test("a review running on this head and base is the one the button opens", async
   slot.lifecycle.unmount();
 });
 
-test("the gear edits the standing review instructions", async () => {
-  const rpc: Handlers = {
-    agentActivity: () => noActivity,
-    reviewInstructions: () => ({ instructions: "Flag missing tests." }),
-    setReviewInstructions: (input: { instructions: string }) => input,
-  };
-  const slot = mount(ReviewWithBbButton, rpc);
-  fireEvent.click(await slot.findByRole("button", { name: "bb review instructions" }));
-
-  const field = (await slot.findByRole("textbox", {
-    name: "Review instructions",
-  })) as HTMLTextAreaElement;
-  expect(field.value).toBe("Flag missing tests.");
-  expect(slot.getByText("Standing criteria and report format for every bb review")).toBeTruthy();
-  expect((slot.getByRole("button", { name: "Save" }) as HTMLButtonElement).disabled).toBe(true);
-
-  fireEvent.change(field, { target: { value: "Flag missing tests.\nIgnore style." } });
-  fireEvent.click(slot.getByRole("button", { name: "Save" }));
-  await gone(() => slot.queryByRole("textbox", { name: "Review instructions" }));
-  expect(slot.rpcCalls.find((call) => call.method === "setReviewInstructions")?.input).toEqual({
-    instructions: "Flag missing tests.\nIgnore style.",
-  });
+test("the review button has no settings option", async () => {
+  const slot = mount(ReviewWithBbButton, { agentActivity: () => noActivity });
+  await slot.findByRole("button", { name: "Review with bb" });
+  expect(slot.queryByRole("button", { name: "bb review instructions" })).toBeNull();
   slot.lifecycle.unmount();
 });
 
@@ -480,8 +474,8 @@ test("a finding becomes a draft comment in the pending review", async () => {
     startSide: "RIGHT",
   });
   // The summary typed so far stays, and the count is the server's.
-  const cached = pluginQueryClient.getQueryData<PullRequest>(
-    pluginRpc.pullRequest.queryKey({ account: pr.account, ref: pr.ref }),
+  const cached = queryClient.getQueryData<PullRequest>(
+    queryKey("pullRequest", { account: pr.account, ref: pr.ref }),
   );
   expect(cached?.pendingReview).toEqual({
     id: "PRR_pending",
@@ -533,8 +527,8 @@ test("a finding can be drafted again once its draft leaves the pending review", 
   fireEvent.click(await slot.findByRole("button", { name: "Add as draft comment" }));
   expect(await slot.findByText("In your pending review")).toBeTruthy();
   // The read after adding it lands, with the draft in it.
-  await pluginQueryClient.refetchQueries(
-    { queryKey: pluginRpc.pullRequest.queryKey({ account: pr.account, ref: pr.ref }) },
+  await queryClient.refetchQueries(
+    { queryKey: queryKey("pullRequest", { account: pr.account, ref: pr.ref }) },
     { cancelRefetch: false },
   );
   expect(slot.getByText("In your pending review")).toBeTruthy();
@@ -674,9 +668,9 @@ test("a finding saved while an older read is out still shows saved when the view
   // The viewer leaves before GitHub answers, and the older read lands last.
   first.lifecycle.unmount();
   answer();
-  await waitFor(() => expect(pluginQueryClient.isMutating()).toBe(0));
+  await waitFor(() => expect(queryClient.isMutating()).toBe(0));
   landOlder();
-  await waitFor(() => expect(pluginQueryClient.isFetching()).toBe(0));
+  await waitFor(() => expect(queryClient.isFetching()).toBe(0));
 
   const again = mount(live(FindingsCard, PAGE_READ), rpc);
   expect(await again.findByText("In your pending review")).toBeTruthy();
@@ -704,8 +698,8 @@ test("the first draft starts a pending review that can be submitted or discarded
   });
   fireEvent.click(await slot.findByRole("button", { name: "Add as draft comment" }));
   expect(await slot.findByText("In your pending review")).toBeTruthy();
-  const cached = pluginQueryClient.getQueryData<PullRequest>(
-    pluginRpc.pullRequest.queryKey({ account: pr.account, ref: pr.ref }),
+  const cached = queryClient.getQueryData<PullRequest>(
+    queryKey("pullRequest", { account: pr.account, ref: pr.ref }),
   );
   expect(cached?.pendingReview).toEqual({ id: "PRR_new", body: "", draftCount: 1 });
 
@@ -746,7 +740,7 @@ test("a finding being saved is sent once also from the pull request opened under
   await waitFor(() => expect(upper!.getAttribute("aria-busy")).toBe("true"));
 
   answer();
-  await waitFor(() => expect(pluginQueryClient.isMutating()).toBe(0));
+  await waitFor(() => expect(queryClient.isMutating()).toBe(0));
   expect(draftWrites(slot)).toHaveLength(1);
   slot.lifecycle.unmount();
 });
@@ -860,7 +854,7 @@ test("a clean review says so, and no review shows nothing", async () => {
   const clean = mount(FindingsCard, { agentActivity: () => reviewed([]) });
   expect(await clean.findByText("No findings.")).toBeTruthy();
   clean.lifecycle.unmount();
-  pluginQueryClient.clear();
+  queryClient.clear();
 
   const none = mount(FindingsCard, { agentActivity: () => noActivity });
   await waitFor(() => expect(none.rpcCalls).toHaveLength(1));

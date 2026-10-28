@@ -1,5 +1,5 @@
-// derivePluginId decides the id bb uses for routes, storage, settings, and CLI
-// commands. If these scripts derive it differently from bb, they address
+// derivePluginId decides the id bb uses for routes, storage, and settings.
+// If these scripts derive it differently from bb, they address
 // plugins by a name bb never had — so this suite pins the shared rule and the
 // invariant the rest of the repo leans on: directory name == plugin id.
 import { describe, expect, test } from "bun:test";

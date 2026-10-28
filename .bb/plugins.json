@@ -4,6 +4,10 @@
   "name": "bb-plugins",
   "plugins": [
     {
+      "name": "t3-composer",
+      "source": "./plugins/t3-composer"
+    },
+    {
       "name": "agentation",
       "source": "./plugins/agentation"
     },
@@ -14,10 +18,6 @@
     {
       "name": "amp",
       "source": "./plugins/amp"
-    },
-    {
-      "name": "cloudflare",
-      "source": "./plugins/cloudflare"
     },
     {
       "name": "code-review",
@@ -32,6 +32,10 @@
       "source": "./plugins/dotfiles"
     },
     {
+      "name": "gcp-machine",
+      "source": "./plugins/gcp-machine"
+    },
+    {
       "name": "gh-stack",
       "source": "./plugins/gh-stack"
     },
@@ -44,8 +48,8 @@
       "source": "./plugins/gtd-sidebar"
     },
     {
-      "name": "last-turn-diff",
-      "source": "./plugins/last-turn-diff"
+      "name": "html",
+      "source": "./plugins/html"
     },
     {
       "name": "monokai",
@@ -54,14 +58,6 @@
     {
       "name": "prompt-editor",
       "source": "./plugins/prompt-editor"
-    },
-    {
-      "name": "review",
-      "source": "./plugins/review"
-    },
-    {
-      "name": "my-stack",
-      "source": "./plugins/my-stack"
     },
     {
       "name": "thread-limit",
@@ -82,6 +78,14 @@
     {
       "name": "whiteboard",
       "source": "./plugins/whiteboard"
+    },
+    {
+      "name": "magic-compose",
+      "source": "./plugins/magic-compose"
+    },
+    {
+      "name": "slopcop",
+      "source": "./plugins/slopcop"
     }
   ]
 }

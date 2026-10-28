@@ -1,17 +1,24 @@
 import "./dom.ts";
 import { beforeEach, expect, jest, setSystemTime, test } from "bun:test";
-import { PluginQueryBoundary, pluginQueryClient } from "@bb-kit/core/rpc/query";
+import { QueryClientProvider } from "@tanstack/react-query";
+import { queryClient } from "../src/app/query.ts";
 import type { ChangedFiles, PullRequest, ReviewThread } from "../src/shared/schema.ts";
 import { agentActivity, checks, inbox, pullRequest } from "./app-fixtures.ts";
 
-const { act, fireEvent, waitFor, within } = await import("@testing-library/react");
+const { act, fireEvent, waitFor, within, configure } = await import("@testing-library/react");
 const { loadPluginApp, renderSlot } = await import("@get-bb/plugin-sdk/testing/app");
+configure({ asyncUtilTimeout: 5000 });
 const { REVEAL_EVENT } = await import("../src/app/finding.tsx");
 const { NewCommentForm } = await import("../src/app/comment-form.tsx");
-const { rpc } = await import("../src/app/rpc.ts");
+const { queryKey } = await import("../src/app/rpc.ts");
+
+function diffBody(card: HTMLElement): HTMLElement {
+  const id = within(card).getByRole("checkbox").getAttribute("aria-controls")!;
+  return document.getElementById(id)!;
+}
 
 beforeEach(() => {
-  pluginQueryClient.clear();
+  queryClient.clear();
   window.localStorage.clear();
 });
 
@@ -71,6 +78,7 @@ const pr: PullRequest = {
 const files: ChangedFiles = {
   headRefOid: pr.headRefOid,
   baseRefName: pr.baseRefName,
+  comparison: null,
   files: [
     {
       path: "src/login.ts",
@@ -126,7 +134,10 @@ function handlers(calls: Call[]) {
     setViewed: record("setViewed", (input: { viewed: boolean }) => ({
       viewed: input.viewed ? "viewed" : "unviewed",
     })),
-    replyDraft: record("replyDraft", () => ({ commentId: "C9" })),
+    replyDraft: record("replyDraft", () => ({
+      commentId: "C9",
+      pendingReview: { id: "PRR1", draftCount: 2 },
+    })),
     deleteDraft: record("deleteDraft", () => ({ ok: true })),
     addDraftComment: record("addDraftComment", () => ({
       threadId: "TNEW",
@@ -155,25 +166,133 @@ function placeAt(element: Element, top: number, bottom: number): void {
     ({ top, bottom, left: 0, right: 0, width: 0, height: bottom - top, x: 0, y: top }) as DOMRect;
 }
 
+test("returning to Summary scrolls the mounted review back to its overview", async () => {
+  const { panel, render } = await changesTab();
+  const slot = render();
+  await slot.findByRole("article", { name: "src/login.ts" });
+  const area = slot.container.querySelector<HTMLElement>("[data-cr-scroll]")!;
+  const overview = slot.container.querySelector<HTMLElement>('[data-cr-section="summary"]')!;
+  placeAt(area, 100, 900);
+  overview.getBoundingClientRect = () => ({ top: 112 - area.scrollTop }) as DOMRect;
+  area.scrollTop = 500;
+  const Page = panel.component;
+  slot.lifecycle.rerender(<Page subPath="acme/api/pull/42/summary" />);
+  expect(slot.container.querySelector("[data-cr-scroll]")).toBe(area);
+  expect(area.scrollTop).toBe(0);
+  // A background data refresh does not return the reader to the top.
+  area.scrollTop = 300;
+  await act(async () => {
+    queryClient.setQueryData(queryKey("changedFiles", { account: pr.account, ref: pr.ref }), {
+      ...files,
+    });
+  });
+  expect(area.scrollTop).toBe(300);
+  slot.lifecycle.unmount();
+});
+
+test("a late Changes route cannot override a revealed file", async () => {
+  const { panel, render } = await changesTab();
+  const slot = render();
+  const Page = panel.component;
+  await slot.findByRole("article", { name: "src/login.ts" });
+  slot.lifecycle.rerender(<Page subPath="acme/api/pull/42/summary" />);
+  const area = slot.container.querySelector<HTMLElement>("[data-cr-scroll]")!;
+  const card = slot.getByRole("article", { name: "src/login.ts" });
+  const heading = slot.container.querySelector('[data-cr-section="changes"]')!;
+  placeAt(area, 100, 900);
+  card.getBoundingClientRect = () => ({ top: 1700 - area.scrollTop }) as DOMRect;
+  heading.getBoundingClientRect = () => ({ top: 1100 - area.scrollTop }) as DOMRect;
+  area.scrollTop = 500;
+  await act(async () => {
+    window.dispatchEvent(
+      new CustomEvent(REVEAL_EVENT, { detail: { path: "src/login.ts", line: 0, side: "RIGHT" } }),
+    );
+  });
+  await waitFor(() => expect(area.scrollTop).toBe(1592));
+  slot.lifecycle.rerender(<Page subPath="acme/api/pull/42/changes" />);
+  expect(area.scrollTop).toBe(1592);
+  slot.lifecycle.unmount();
+});
+
+test("finishing a slow diff load preserves the reader's scroll and reserved file controls", async () => {
+  let finish!: (value: ChangedFiles) => void;
+  const pending = new Promise<ChangedFiles>((resolve) => {
+    finish = resolve;
+  });
+  const slot = (await changesTab([], { changedFiles: () => pending })).render();
+  await slot.findByText("Loading changed files…");
+  const area = slot.container.querySelector<HTMLElement>("[data-cr-scroll]")!;
+  const rail = slot.getByRole("navigation", { name: "Changed files" });
+  const toolbar = slot.getByRole("button", { name: "Split" });
+  fireEvent.wheel(area);
+  area.scrollTop = 350;
+  finish(files);
+  await slot.findByRole("article", { name: "src/login.ts" });
+  expect(slot.container.querySelector("[data-cr-scroll]")).toBe(area);
+  expect(slot.getByRole("navigation", { name: "Changed files" })).toBe(rail);
+  expect(slot.getByRole("button", { name: "Split" })).toBe(toolbar);
+  expect(area.scrollTop).toBe(350);
+  slot.lifecycle.unmount();
+});
+
+test("pending and failed files do not describe existing comments as orphaned", async () => {
+  let fail!: (error: Error) => void;
+  const pending = new Promise<ChangedFiles>((_resolve, reject) => {
+    fail = reject;
+  });
+  const slot = (await changesTab([], { changedFiles: () => pending })).render();
+  await slot.findByText("Loading changed files…");
+  expect(
+    slot.queryByRole("region", { name: "Comments on files no longer in the diff" }),
+  ).toBeNull();
+  fail(new Error("Files unavailable"));
+  await slot.findByText("Changed files failed to load", {}, { timeout: 5000 });
+  expect(
+    slot.queryByRole("region", { name: "Comments on files no longer in the diff" }),
+  ).toBeNull();
+  slot.lifecycle.unmount();
+});
+
 test("lists every changed file with its threads inline, and folds the viewed one", async () => {
   const slot = (await changesTab()).render();
   await slot.findByText("1 of 3 files viewed");
   await slot.findByRole("article", { name: "Comment by ada" });
 
   // Each file's card in order, and ada's thread inside the diff of the file it is on.
-  expect(slot.getAllByRole("article").map((card) => card.getAttribute("aria-label"))).toEqual([
-    "src/login.ts",
-    "Comment by ada",
-    "assets/logo.png",
-    "docs/old.md",
-  ]);
+  expect(
+    slot
+      .getAllByRole("article")
+      .map((card) => card.getAttribute("aria-label"))
+      .filter(Boolean),
+  ).toEqual(["src/login.ts", "Comment by ada", "assets/logo.png", "docs/old.md"]);
   expect(
     slot.getByText("GitHub sends no diff for this file. It is binary, or too large to show here.", {
       exact: false,
     }),
   ).toBeTruthy();
-  expect(slot.getByRole("button", { name: "Expand docs/old.md" })).toBeTruthy();
-  expect(slot.getByRole("button", { name: "Collapse src/login.ts" })).toBeTruthy();
+  expect(diffBody(slot.getByRole("article", { name: "docs/old.md" })).hidden).toBe(true);
+  expect(diffBody(slot.getByRole("article", { name: "src/login.ts" })).hidden).toBe(false);
+  expect(slot.queryByRole("button", { name: "Collapse src/login.ts" })).toBeNull();
+  expect(
+    within(slot.getByRole("navigation", { name: "Changed files" })).queryByRole("checkbox"),
+  ).toBeNull();
+  slot.lifecycle.unmount();
+});
+
+test("a failed refresh keeps the files last read on screen and says they are not updated", async () => {
+  queryClient.setQueryData(queryKey("changedFiles", { account: pr.account, ref: pr.ref }), files, {
+    updatedAt: Date.now() - 60_000,
+  });
+  const slot = (
+    await changesTab([], {
+      changedFiles: () => {
+        throw new Error("GitHub did not answer");
+      },
+    })
+  ).render();
+  expect(await slot.findByText(/^Not updated/, {}, { timeout: 5_000 })).toBeTruthy();
+  expect(slot.getByText("1 of 3 files viewed")).toBeTruthy();
+  expect(slot.queryByText("Changed files failed to load")).toBeNull();
   slot.lifecycle.unmount();
 });
 
@@ -197,14 +316,14 @@ test("a generated file sorts after the rest and starts folded, and opens on requ
     slot
       .getAllByRole("article")
       .map((card) => card.getAttribute("aria-label"))
-      .filter((name) => !name?.startsWith("Comment")),
+      .filter((name) => name && !name.startsWith("Comment")),
   ).toEqual(["src/login.ts", "assets/logo.png", "docs/old.md", "bun.lock"]);
   const card = slot.getByRole("article", { name: "bun.lock" });
   expect(within(card).getByText("Generated")).toBeTruthy();
   expect(within(card).getByText("Generated file, 5 changed lines, folded.")).toBeTruthy();
 
   fireEvent.click(within(card).getByRole("button", { name: "Show diff" }));
-  expect(await within(card).findByRole("button", { name: "Collapse bun.lock" })).toBeTruthy();
+  await waitFor(() => expect(diffBody(card).hidden).toBe(false));
   slot.lifecycle.unmount();
 });
 
@@ -223,7 +342,7 @@ test("marking a file viewed tells GitHub and folds its card", async () => {
       input: { account: "scott", pullRequestId: "PR_kwDOA42", path: "src/login.ts", viewed: true },
     },
   ]);
-  expect(slot.getByRole("button", { name: "Expand src/login.ts" })).toBeTruthy();
+  expect(diffBody(slot.getByRole("article", { name: "src/login.ts" })).hidden).toBe(true);
   slot.lifecycle.unmount();
 });
 
@@ -397,12 +516,12 @@ test("folding a card from deep in its diff brings its header back to the top", a
   area.scrollTop = 3_000;
 
   fireEvent.click(within(login).getByRole("checkbox", { name: "Viewed src/login.ts" }));
-  expect(slot.getByRole("button", { name: "Expand src/login.ts" })).toBeTruthy();
+  expect(diffBody(slot.getByRole("article", { name: "src/login.ts" })).hidden).toBe(true);
   // Its top lands 8px under the area's top: 3000 - 600 - 8.
   expect(area.scrollTop).toBe(2_392);
 
   // A card below the reader folds where it is.
-  fireEvent.click(slot.getByRole("button", { name: "Collapse assets/logo.png" }));
+  fireEvent.click(within(logo).getByRole("checkbox", { name: "Viewed assets/logo.png" }));
   expect(area.scrollTop).toBe(2_392);
   slot.lifecycle.unmount();
 });
@@ -454,6 +573,26 @@ test("deleting a draft asks first, then deletes only that comment", async () => 
   slot.lifecycle.unmount();
 });
 
+test("a failed draft edit reopens with the text that was not saved", async () => {
+  const slot = (
+    await changesTab([], {
+      editDraft: () => {
+        throw new Error("GitHub refused the edit");
+      },
+    })
+  ).render();
+  fireEvent.click(await slot.findByRole("button", { name: "1 outdated comment" }));
+  fireEvent.click(await slot.findByRole("button", { name: "Edit draft comment" }));
+  const box = slot.getByRole("textbox", { name: "Edit draft comment" });
+  fireEvent.change(box, { target: { value: "My better wording" } });
+  fireEvent.click(slot.getByRole("button", { name: "Save" }));
+
+  const reopened = await slot.findByRole("textbox", { name: "Edit draft comment" });
+  await waitFor(() => expect((reopened as HTMLTextAreaElement).value).toBe("My better wording"));
+  expect(slot.getAllByText(/GitHub refused the edit/).length).toBeGreaterThan(0);
+  slot.lifecycle.unmount();
+});
+
 test("a Show in Changes request sent before the tab mounts opens that file", async () => {
   const { render } = await changesTab();
   window.dispatchEvent(
@@ -464,7 +603,9 @@ test("a Show in Changes request sent before the tab mounts opens that file", asy
   const slot = render();
 
   // The viewed file starts folded, and the request opens it.
-  expect(await slot.findByRole("button", { name: "Collapse docs/old.md" })).toBeTruthy();
+  await waitFor(() =>
+    expect(diffBody(slot.getByRole("article", { name: "docs/old.md" })).hidden).toBe(false),
+  );
   slot.lifecycle.unmount();
 });
 
@@ -490,7 +631,9 @@ test("a Show in Changes request waits out a slow first load", async () => {
   setSystemTime(new Date(Date.now() + 10_000));
   try {
     load!();
-    expect(await slot.findByRole("button", { name: "Collapse docs/old.md" })).toBeTruthy();
+    await waitFor(() =>
+      expect(diffBody(slot.getByRole("article", { name: "docs/old.md" })).hidden).toBe(false),
+    );
   } finally {
     setSystemTime();
     slot.lifecycle.unmount();
@@ -509,7 +652,7 @@ test("a request no tab took in time is ignored by a later visit", async () => {
   const slot = render();
   try {
     await slot.findByText("1 of 3 files viewed");
-    expect(slot.getByRole("button", { name: "Expand docs/old.md" })).toBeTruthy();
+    expect(diffBody(slot.getByRole("article", { name: "docs/old.md" })).hidden).toBe(true);
   } finally {
     setSystemTime();
     slot.lifecycle.unmount();
@@ -697,8 +840,8 @@ test("files still behind after a read are read again later, then offer a refresh
 
   // A later read that slips back behind gets fresh tries, not the spent ones.
   act(() => {
-    void pluginQueryClient.invalidateQueries({
-      queryKey: rpc.changedFiles.queryKey({ account: pr.account, ref: pr.ref }),
+    void queryClient.invalidateQueries({
+      queryKey: queryKey("changedFiles", { account: pr.account, ref: pr.ref }),
     });
   });
   await waitFor(() => expect(held).toHaveLength(6));
@@ -748,8 +891,8 @@ test("a push to the pull request starts its spent tries over", async () => {
     // The pull request moves on, and the files are read again at once.
     current = { ...pr, headRefOid: "5".repeat(40) };
     await act(async () => {
-      await pluginQueryClient.invalidateQueries({
-        queryKey: rpc.pullRequest.queryKey({ account: pr.account, ref: pr.ref }),
+      await queryClient.invalidateQueries({
+        queryKey: queryKey("pullRequest", { account: pr.account, ref: pr.ref }),
       });
     });
     await tick(0);
@@ -788,7 +931,7 @@ test("a new comment on a range is one addDraftComment, then the form reports the
   const saved: string[] = [];
   let closed = 0;
   const Form = () => (
-    <PluginQueryBoundary>
+    <QueryClientProvider client={queryClient}>
       <NewCommentForm
         pr={pr}
         headRefOid="abc123"
@@ -798,7 +941,7 @@ test("a new comment on a range is one addDraftComment, then the form reports the
         onSaved={(threadId) => saved.push(threadId)}
         onClose={() => closed++}
       />
-    </PluginQueryBoundary>
+    </QueryClientProvider>
   );
   const slot = renderSlot({ component: Form }, {}, { rpc: handlers(calls) as never });
 
@@ -863,7 +1006,7 @@ test("a Viewed error belongs to the account that wrote it, not to another readin
 
 test("comment text typed as one account does not open in the form of another", () => {
   const Form = ({ account }: { account: string }) => (
-    <PluginQueryBoundary>
+    <QueryClientProvider client={queryClient}>
       <NewCommentForm
         pr={{ ...pr, account }}
         headRefOid="abc123"
@@ -873,7 +1016,7 @@ test("comment text typed as one account does not open in the form of another", (
         onSaved={() => {}}
         onClose={() => {}}
       />
-    </PluginQueryBoundary>
+    </QueryClientProvider>
   );
   const name = "Comment on line 5 of src/login.ts";
   const typed = renderSlot({ component: () => <Form account="scott" /> }, {}, { rpc: {} as never });

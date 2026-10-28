@@ -1,14 +1,55 @@
 import { z } from "zod";
 
 /**
- * The wire model. `but --json` is the only source for workspace shape, so
- * every field here is something the CLI already knows; the host narrows the
- * CLI's freeform strings to these unions and never invents a value.
+ * The wire model. `but --json` owns workspace shape; plain checkouts carry
+ * only their actual Git branch and latest commit. The host narrows the
+ * CLIs' freeform strings to these unions and never invents a value.
  */
 
 export const environmentPathSchema = z.string().min(1).max(16_384);
 /** Relative to the environment root, or "." for the root repository itself. */
 export const repositoryKeySchema = z.string().min(1).max(1024);
+/** A checkout selected from the matching-repository cards. Hosts validate its provenance again. */
+export const checkoutSelectionSchema = z.strictObject({
+  hostId: z.string().min(1),
+  path: environmentPathSchema,
+});
+
+/** A native New thread draft can reuse only an exact, still-selectable BB environment. */
+export const checkoutChatTargetInputSchema = z.strictObject({
+  threadId: z.string().min(1),
+  environmentId: z.string().min(1).optional(),
+  checkout: checkoutSelectionSchema,
+  repositoryKey: repositoryKeySchema.optional(),
+});
+
+export const checkoutChatTargetSchema = z.discriminatedUnion("state", [
+  z.strictObject({
+    state: z.literal("ready"),
+    projectId: z.string().min(1),
+    hostId: z.string().min(1),
+    environmentId: z.string().min(1),
+    path: environmentPathSchema,
+  }),
+  z.strictObject({ state: z.literal("unavailable"), reason: z.string().min(1) }),
+]);
+
+/** The branch and tip the reader saw before an ordinary Git checkout write. */
+export const observedCheckoutSchema = z.strictObject({
+  branch: z.string().min(1).nullable(),
+  head: z.string().nullable(),
+  origin: z.string().nullable(),
+});
+
+export const checkoutIdentitySchema = z.strictObject({
+  path: environmentPathSchema,
+  branch: z.string().nullable(),
+  head: z.string().nullable(),
+  origin: z.string().nullable(),
+  commonDir: environmentPathSchema,
+  kind: z.enum(["git", "gitbutler"]),
+});
+
 export const commitIdSchema = z.string().regex(/^[0-9a-fA-F]{4,64}$/);
 
 export const changeKindSchema = z.enum(["added", "modified", "deleted", "renamed", "copied"]);
@@ -102,15 +143,33 @@ export const workspaceStateSchema = z.enum([
   "error",
 ]);
 
+/** Server-rendered requests for an ordinary Git checkout's agent controls. */
+export const nativeAgentPromptsSchema = z.strictObject({
+  guidance: z.string().min(1),
+  reword: z.string().min(1),
+  squash: z.string().min(1),
+  move: z.string().min(1),
+  uncommit: z.string().min(1),
+  commit: z.string().min(1),
+});
+
 export const workspaceSchema = z
   .object({
     state: workspaceStateSchema,
+    checkoutIdentity: checkoutIdentitySchema.optional(),
+    nativeAgentPrompts: nativeAgentPromptsSchema.optional(),
     reason: z.string().nullable(),
     /**
      * The thread's environment, so a panel can tell which workspace-changed
      * signals are about it. Null when the thread has no usable environment.
      */
     environmentId: z.string().nullable(),
+    /**
+     * The machine the board was read on, so a panel can tell which
+     * repository-changed signals are about it. Boards stored by older
+     * builds lack it.
+     */
+    hostId: z.string().optional(),
     /** The repository the host read, "." for the root. Null when it found none. */
     repositoryKey: z.string().nullable(),
     repoName: z.string(),
@@ -126,8 +185,12 @@ export const workspaceSchema = z
   })
   .strict();
 
-/** What the host reads. The server knows the environment and adds it. */
-export const hostWorkspaceSchema = workspaceSchema.omit({ environmentId: true });
+/** What the host reads. The server adds environment identity and agent text. */
+export const hostWorkspaceSchema = workspaceSchema.omit({
+  environmentId: true,
+  hostId: true,
+  nativeAgentPrompts: true,
+});
 
 export const repositorySchema = z.object({ key: z.string(), name: z.string() }).strict();
 
@@ -188,6 +251,47 @@ export const filePatchSchema = z
 export const patchesSchema = z
   .object({ files: z.array(filePatchSchema), truncated: z.boolean() })
   .strict();
+
+/**
+ * What a path holds at a commit, read without its content: another plugin's
+ * preview decides from this whether, and how, to read the file.
+ */
+export const blobDescriptorSchema = z.discriminatedUnion("kind", [
+  z.object({ kind: z.literal("missing") }).strict(),
+  z
+    .object({
+      kind: z.literal("blob"),
+      oid: z.string(),
+      size: z.number().int().nonnegative(),
+      /** A Git LFS pointer's object, and whether this checkout's store holds it already. */
+      lfs: z
+        .object({ oid: z.string(), size: z.number().int().nonnegative(), local: z.boolean() })
+        .strict()
+        .nullable(),
+    })
+    .strict(),
+  z.object({ kind: z.literal("symlink"), target: z.string() }).strict(),
+  z.object({ kind: z.literal("submodule"), oid: z.string() }).strict(),
+]);
+export type BlobDescriptor = z.infer<typeof blobDescriptorSchema>;
+
+/** The content a chunk reads: a Git blob, or the Git LFS object a pointer names. */
+export const blobObjectSchema = z.discriminatedUnion("kind", [
+  z
+    .object({ kind: z.literal("git"), oid: z.string().regex(/^[0-9a-f]{40}(?:[0-9a-f]{24})?$/) })
+    .strict(),
+  z
+    .object({
+      kind: z.literal("lfs"),
+      oid: z.string().regex(/^[0-9a-f]{64}$/),
+      size: z.number().int().nonnegative(),
+    })
+    .strict(),
+]);
+export type BlobObject = z.infer<typeof blobObjectSchema>;
+
+/** A file in a range, `base..head`, as a branch review names it. */
+export const blobPathSchema = z.string().min(1).max(4096);
 
 /**
  * A branch name as an argv value. No whitespace, and no leading dash, so `but`
@@ -275,6 +379,18 @@ export const butActionResultSchema = z.discriminatedUnion("status", [
   z.object({ status: z.literal("confirm"), risk: actionRiskSchema }).strict(),
 ]);
 
+/**
+ * A write's outcome and the board it left, so the panel draws it without
+ * reading it again. No board when the write only asked a question.
+ */
+export const hostButActionResponseSchema = z
+  .object({ result: butActionResultSchema, board: hostWorkspaceSchema.nullable() })
+  .strict();
+
+export const butActionResponseSchema = z
+  .object({ result: butActionResultSchema, workspace: workspaceSchema.nullable() })
+  .strict();
+
 /** Where a branch's review lives on its forge, or null when it has none. */
 export const reviewUrlSchema = z.object({ url: z.string().nullable() }).strict();
 
@@ -353,13 +469,15 @@ export const repositoryOriginSchema = z
   .object({ path: z.string(), origin: originSchema.nullable() })
   .strict();
 
-/** A GitButler workspace on some machine, read by that machine's host. */
+/** A GitButler workspace or named Git checkout, read by that machine's host. */
 export const hostCheckoutSchema = z
   .object({
     path: z.string(),
     state: workspaceStateSchema,
     reason: z.string().nullable(),
     stacks: z.array(stackSchema),
+    /** Read-only Git facts for a checkout that is not a GitButler workspace. */
+    gitBranch: z.strictObject({ name: z.string(), head: baseCommitSchema.nullable() }).optional(),
   })
   .strict();
 
@@ -444,6 +562,7 @@ export type Stack = z.infer<typeof stackSchema>;
 export type BaseCommit = z.infer<typeof baseCommitSchema>;
 export type Upstream = z.infer<typeof upstreamSchema>;
 export type Workspace = z.infer<typeof workspaceSchema>;
+export type NativeAgentPrompts = z.infer<typeof nativeAgentPromptsSchema>;
 export type HostWorkspace = z.infer<typeof hostWorkspaceSchema>;
 export type WorkspaceState = z.infer<typeof workspaceStateSchema>;
 export type Repository = z.infer<typeof repositorySchema>;
@@ -455,6 +574,7 @@ export type BranchStatus = z.infer<typeof branchStatusSchema>;
 export type PushMode = z.infer<typeof pushModeSchema>;
 export type ButAction = z.infer<typeof butActionSchema>;
 export type ButActionResult = z.infer<typeof butActionResultSchema>;
+export type ButActionResponse = z.infer<typeof butActionResponseSchema>;
 export type ActionRisk = z.infer<typeof actionRiskSchema>;
 export type ReviewRequest = z.infer<typeof reviewRequestSchema>;
 export type Subthread = z.infer<typeof subthreadSchema>;
@@ -468,3 +588,8 @@ export type ParkedBranches = z.infer<typeof parkedBranchesSchema>;
 export type HostCheckout = z.infer<typeof hostCheckoutSchema>;
 export type Checkout = z.infer<typeof checkoutSchema>;
 export type OtherMachines = z.infer<typeof otherMachinesSchema>;
+
+export type CheckoutSelection = z.infer<typeof checkoutSelectionSchema>;
+export type CheckoutIdentity = z.infer<typeof checkoutIdentitySchema>;
+export type ObservedCheckout = z.infer<typeof observedCheckoutSchema>;
+export type CheckoutChatTarget = z.infer<typeof checkoutChatTargetSchema>;

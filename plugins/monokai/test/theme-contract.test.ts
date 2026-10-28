@@ -1,7 +1,14 @@
 import { describe, expect, test } from "bun:test";
-import { readFile } from "node:fs/promises";
+import { spawnSync } from "node:child_process";
+import { mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { fileURLToPath } from "node:url";
-import { readCodeThemeRules } from "../scripts/code-theme-rules";
+import {
+  type CodeThemeRuleFile,
+  codeThemeRulesPath,
+  readCodeThemeRules,
+} from "../scripts/code-theme-rules";
 import { auditTheme, renderCodeTheme, renderTheme, roleValues } from "../scripts/generate-theme";
 import { convertRules } from "../scripts/sync-code-theme";
 
@@ -45,14 +52,14 @@ describe("bb Monokai surface palette", () => {
       ".dark code.bg-muted\\/70,\n.dark .bb-markdown-prose :not(pre) > code {\n  background-color: var(--accent);\n  color: #eed996;",
     );
     expect(theme).toContain(
-      ".dark [data-message-column].group\\/message [data-markdown-preview],\n.dark .bb-markdown-prose,\n.dark .canvas-prose [data-markdown-preview] {\n  font-size: max(14px, var(--text-sm))",
+      ".dark [data-message-column].group\\/message [data-markdown-preview],\n.dark .bb-markdown-prose,\n.dark .canvas-prose [data-markdown-preview] {\n  font-size: var(--agent-fluid-size)",
     );
     expect(theme).toContain("--terminal-background: #181818");
   });
 
   test("names remote machines with hues outside the feedback families", () => {
     expect(theme).toContain(
-      "--machine-1: #3093f4; /* 5.59:1 */\n  --machine-2: #75f0ff; /* 13.24:1 */\n  --machine-3: #ee8fc8; /* 7.95:1 */\n  --machine-4: #7cacfe; /* 7.77:1 */",
+      "--machine-1: #2987f8; /* 5.00:1 */\n  --machine-2: #07c3de; /* 8.35:1 */\n  --machine-3: #6dfee5; /* 14.34:1 */\n  --machine-4: #fd7ec8; /* 7.61:1 */\n  --machine-5: #aaa0fb; /* 7.72:1 */\n  --machine-6: #fec4ff; /* 12.31:1 */",
     );
   });
 
@@ -74,12 +81,12 @@ describe("bb Monokai surface palette", () => {
     );
   });
 
-  test("styles conversation links with an alpha-derived accent hover surface", () => {
+  test("styles conversation links as accent text with T3's dotted hover underline", () => {
     expect(theme).toContain(
-      ".dark [data-message-column] [data-markdown-preview] a.underline,\n.dark .bb-markdown-prose a {\n  color: var(--primary);\n  text-decoration-line: none;",
+      ".dark [data-message-column] [data-markdown-preview] a.underline,\n.dark .bb-markdown-prose a {\n  color: var(--primary);\n  text-decoration-line: none;\n}",
     );
     expect(theme).toContain(
-      "@media (hover: hover) {\n  .dark [data-message-column] [data-markdown-preview] a.underline:hover,\n  .dark .bb-markdown-prose a:hover {\n    background-color: #88c0d026;",
+      "@media (hover: hover) {\n  .dark [data-message-column] [data-markdown-preview] a.underline:hover,\n  .dark .bb-markdown-prose a:hover {\n    background-image: radial-gradient(circle, currentcolor 0.75px, transparent 1px);",
     );
   });
 });
@@ -99,7 +106,7 @@ describe("bb Monokai contract audit", () => {
       ".dark [data-monokai-diff-shell] {\n  background-color: var(--agent-surface-background);",
     );
     expect(theme).toContain(
-      ".dark .smart-embed-header,\n.dark .last-turn-diff-heading {\n  background-color: var(--agent-surface-background);",
+      ".dark .smart-embed-header {\n  background-color: var(--agent-surface-background);",
     );
     expect(theme).toContain(".font-mono {\n  font-family: var(--font-sans);");
     expect(theme).toContain(".dark .smart-embed-path,");
@@ -231,44 +238,72 @@ describe("bb Monokai contract audit", () => {
     );
   });
 
-  test("sets agent replies and trace rows on the Codex rhythm", () => {
+  test("sets agent replies on T3 Code's markdown geometry and trace rows on the Codex rhythm", () => {
     const agent = ".dark [data-message-column].group\\/message [data-markdown-preview]";
     expect(theme).toContain(
-      `${agent},\n.dark .bb-markdown-prose,\n.dark .canvas-prose [data-markdown-preview] {\n  --agent-md-space: calc(max(14px, var(--text-sm)) / 4);\n  font-weight: 430;`,
+      `${agent},\n.dark .bb-markdown-prose,\n.dark .canvas-prose [data-markdown-preview] {\n  --agent-md-rem: calc(var(--agent-fluid-size) / 0.875);\n  --md-table-start-offset: 0px;\n  font-weight: 400;\n  line-height: 1.625;`,
     );
     expect(theme).toContain(
-      `${agent} h1,\n.dark .bb-markdown-prose h1 {\n  margin: calc(var(--agent-md-space) * 4) 0 8px;\n  font-size: calc(var(--agent-md-space) * 6);`,
+      `${agent} :is(p, ul, ol, blockquote, hr):not([data-bb-plugin-root] *),\n.dark .bb-markdown-prose :is(p, ul, ol, blockquote, hr) {\n  margin: calc(var(--agent-md-rem) * 0.65) 0;`,
     );
     expect(theme).toContain(
-      `${agent} > p + p,\n.dark .bb-markdown-prose > p + p {\n  margin-top: calc(var(--agent-md-space) * 4);`,
+      `${agent} h1:not([data-bb-plugin-root] *),\n.dark .bb-markdown-prose h1 {\n  font-size: calc(var(--agent-md-rem) * 1.25);`,
     );
-    expect(theme).toContain(`${agent} li,\n.dark .bb-markdown-prose li {\n  margin: 0 0 4px;`);
     expect(theme).toContain(
-      `${agent} :is(strong, b),\n.dark .bb-markdown-prose :is(strong, b) {\n  font-weight: 700;`,
+      `${agent} li + li:not([data-bb-plugin-root] *),\n.dark .bb-markdown-prose li + li {\n  margin-top: calc(var(--agent-md-rem) * 0.25);`,
     );
-    expect(theme).toContain('.dark [data-timeline-row-list="top-level"] {\n  gap: 28px;\n}');
-    expect(theme).toContain('.dark [data-timeline-row-list="bundle"] {\n  gap: 8px;');
     expect(theme).toContain(
-      ".dark [data-timeline-row-list] .rounded-md.text-muted-foreground.opacity-40 {\n  opacity: 1;",
+      `${agent} :is(strong, b):not([data-bb-plugin-root] *),\n.dark .bb-markdown-prose :is(strong, b) {\n  font-weight: 600;`,
     );
+    // T3 renders single newlines as CommonMark soft breaks, not line breaks.
+    expect(theme).not.toMatch(
+      /\[data-markdown-preview\][^{]*\bp\b[^{]*\{[^}]*white-space: pre-line/,
+    );
+    // Plugin cards mounted in a reply keep their own spacing, and the
+    // block-margin rule must not outrank the first- and last-child resets.
+    expect(theme).toContain(`${agent} > :first-child${":not([data-bb-plugin-root] *)"},`);
+    // TipTap wraps list items and cells in paragraphs; the adapter resets them.
+    expect(theme).toContain(
+      ".dark .bb-markdown-prose :is(li, th, td) > p,\n.dark .bb-markdown-prose li > div > p {\n  margin: 0;",
+    );
+    expect(theme).toContain('.dark [data-timeline-row-list="top-level"] {\n  gap: 8px;\n}');
+    expect(theme).toContain('.dark [data-timeline-row-list="bundle"] {\n  gap: 0;');
+    // bb's past-row dim (opacity-40) applies; the theme does not undo it.
+    expect(theme).not.toContain(".rounded-md.text-muted-foreground.opacity-40");
     // bb's 20px action row holds the absolutely positioned hover actions.
     // Collapsing it lets them spill over the next timeline item.
     expect(theme).not.toContain(".relative.w-full.h-5");
+    // bb counts inline actions from its 20px boxes, so the T3 fill is drawn
+    // outside them instead of resizing the buttons.
+    expect(theme).not.toContain("padding-inline: 7px");
     expect(theme).toContain(
-      ".dark [data-message-column] .absolute.top-0 > button.size-5 > [data-icon-root].size-3 {\n  width: 16px;\n  height: 16px;",
+      '.dark [data-message-column] .absolute.top-0 > button.size-5::before {\n    content: "";\n    position: absolute;\n    inset: -2px -3px;\n    z-index: -1;\n    border-radius: 8px;',
+    );
+    expect(theme).toContain(
+      ".dark [data-message-column] .absolute.top-0 > button.size-5 > svg[data-icon-root].size-3 * {\n  stroke-width: 2;",
     );
     expect(theme).toContain('> span:empty::after {\n  content: "text";');
     expect(theme).toContain(
-      "  button,\n.dark .bb-markdown-prose .bg-surface-recessed.my-2.rounded-md > .flex.justify-between:first-child button {\n  width: 36px;\n  height: 36px;",
+      "  button,\n.dark .bb-markdown-prose .bg-surface-recessed.my-2.rounded-md > .flex.justify-between:first-child button {\n  width: 24px;\n  height: 24px;",
     );
-    expect(theme).toContain(
-      'a.underline[href^="mailto:"]::before,\n.dark .bb-markdown-prose a[href^="mailto:"]::before {\n  mask-image: url(',
-    );
+    expect(theme).not.toContain('a.underline[href^="mailto:"]::before');
     expect(theme).toContain(
       "a.underline code.bg-muted\\/70,\n.dark .bb-markdown-prose a :not(pre) > code {\n  color: inherit;",
     );
     expect(theme).toContain(
-      ".dark [data-timeline-row-list] span.text-sm.leading-5 {\n  font-size: max(14px, var(--text-sm));\n  line-height: 21px;",
+      ".dark [data-timeline-row-list] span.text-sm.leading-5 {\n  font-size: var(--agent-fluid-size);\n  line-height: 1.5;",
+    );
+    expect(theme).toContain(
+      ".dark [data-timeline-row-list] span.inline-flex.gap-1\\.5 > [data-icon-root].size-3\\.5 {\n  width: 16px;\n  height: 16px;\n  margin-inline-end: 4px;\n  color: var(--readback-foreground);",
+    );
+    expect(theme).toContain(
+      ".dark [data-timeline-row-list] span.inline-flex.gap-1\\.5 > svg[data-icon-root].size-3\\.5 *,\n.dark [data-timeline-row-list] span.inline-flex.gap-1\\.5 > span[data-icon-root].size-3\\.5 > svg * {\n  stroke-width: 2;",
+    );
+    expect(theme).toContain(
+      ".dark .review-canvas-root[data-review-theme] .review-document {\n  --wb-text: calc(var(--agent-fluid-size) * 15 / 14);\n}",
+    );
+    expect(theme).toContain(
+      "@media (max-width: 767px) and (pointer: coarse) {\n  .dark .review-canvas-root[data-review-theme] .review-document {\n    --wb-text: 15px;",
     );
   });
 
@@ -324,10 +359,11 @@ describe("bb Monokai contract audit", () => {
     expect(theme).toContain("  --font-terminal: var(--terminal-font-family);\n");
   });
 
-  test("keeps one fade on timeline status decorations", () => {
+  test("keeps one fade on timeline status decorations without undoing bb's past-row dim", () => {
     expect(theme).toContain(
-      ".dark .group\\/timeline-row > button[aria-expanded] > span > .opacity-40,\n.dark .group\\/timeline-row > button[aria-expanded] .text-subtle-foreground.opacity-75 {\n  opacity: 1;\n}",
+      ".dark .group\\/timeline-row > button[aria-expanded] .text-subtle-foreground.opacity-75 {\n  opacity: 1;\n}",
     );
+    expect(theme).not.toContain("button[aria-expanded] > span > .opacity-40");
   });
 
   test("keeps wrapped inline code chips padded and rounded on each line", () => {
@@ -421,7 +457,7 @@ describe("bb Monokai contract audit", () => {
   });
 
   test("holds machine globes to the 3:1 non-text floor on the sidebar", () => {
-    const changed = theme.replace("--machine-1: #3093f4", "--machine-1: #e3e3dd1f");
+    const changed = theme.replace("--machine-1: #2987f8", "--machine-1: #e3e3dd1f");
     expect(() => auditTheme(changed)).toThrow("--machine-1 on --sidebar: 1.36:1 (needs 3.0:1)");
   });
 });
@@ -507,6 +543,44 @@ describe("bb Monokai code theme", () => {
       { scope: ["markup.heading", "entity.name.section"], foreground: "code.entity" },
       { scope: ["comment"], foreground: "text.comment60", fontStyle: "italic" },
     ]);
+  });
+
+  test("checks an explicit source outside the checkout without changing vendored rules", async () => {
+    const source = await mkdtemp(join(tmpdir(), "monokai-source-"));
+    const original = await readFile(codeThemeRulesPath, "utf8");
+    const script = fileURLToPath(new URL("../scripts/sync-code-theme.ts", import.meta.url));
+    try {
+      const { rules } = JSON.parse(original) as CodeThemeRuleFile;
+      const tokenColors = rules.map(({ scope, foreground, background, fontStyle }) => ({
+        scope,
+        settings: {
+          foreground: foreground ? roleValues[foreground as keyof typeof roleValues] : undefined,
+          background: background ? roleValues[background as keyof typeof roleValues] : undefined,
+          fontStyle,
+        },
+      }));
+      await mkdir(join(source, "themes"));
+      await writeFile(
+        join(source, "themes/generated-textmate.json"),
+        JSON.stringify({ tokenColors }),
+      );
+      await writeFile(join(source, "themes/Cursor Monokai-color-theme.json"), '{"tokenColors":[]}');
+      const checked = spawnSync(process.execPath, [script, "--source", source, "--check"], {
+        encoding: "utf8",
+      });
+      expect(checked.stderr).toBe("");
+      expect(checked.status).toBe(0);
+      const missing = spawnSync(process.execPath, [script, "--check"], { encoding: "utf8" });
+      expect(missing.status).not.toBe(0);
+      expect(missing.stderr).toContain("--source <editor-theme-directory>");
+      const unknown = spawnSync(process.execPath, [script, "--source", source, "--typo"], {
+        encoding: "utf8",
+      });
+      expect(unknown.status).not.toBe(0);
+      expect(await readFile(codeThemeRulesPath, "utf8")).toBe(original);
+    } finally {
+      await rm(source, { recursive: true, force: true });
+    }
   });
 
   test("stops the sync on an editor color with no token role", () => {

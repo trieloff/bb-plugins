@@ -1,10 +1,11 @@
+import { unityDiffSchema, unityMetaDiffSchema } from "@bb-plugins/unity-inspector/model";
 import { z } from "zod";
 
 /*
  * The plugin's domain, shared by the server (which parses GitHub into it) and
  * the app (which renders it). Browser-safe: no node imports.
  *
- * GitHub is the only source of truth for review state. Draft comments live in
+ * GitHub is the source of truth for pull request review state. Draft comments live in
  * the viewer's PENDING review on GitHub, so github.com and this plugin show
  * the same drafts, and nothing is posted until the review is submitted.
  */
@@ -101,7 +102,16 @@ export function prSubPath(ref: PrRef, tab: PrTab = "summary", account?: Account 
 
 /** Inverse of {@link prSubPath}. Null for the inbox (`""`) and anything unknown. */
 export function parsePrSubPath(subPath: string): PrRoute | null {
-  const all = subPath.replace(/^\/+|\/+$/g, "").split("/");
+  let all: string[];
+  try {
+    // BB's URL router may pass encoded path segments (notably `%40login`).
+    all = subPath
+      .replace(/^\/+|\/+$/g, "")
+      .split("/")
+      .map((part) => decodeURIComponent(part));
+  } catch {
+    return null;
+  }
   // A login never holds `@`, and an owner never starts with one.
   const login = all[0]?.startsWith("@") ? all[0].slice(1) : null;
   const account = login === null ? null : accountSchema.safeParse(login);
@@ -120,6 +130,53 @@ export type BranchTab = (typeof BRANCH_TABS)[number];
 
 /** An unpublished branch's id: hex, from its machine, checkout, and name. */
 export const branchIdSchema = z.string().regex(/^[0-9a-f]{12}$/, "Not a branch id.");
+
+/** Local review marks belong to one immutable comparison, including its base. */
+export const branchReviewRangeSchema = z.strictObject({
+  id: branchIdSchema,
+  base: z.string().regex(/^[0-9a-f]{40,64}$/),
+  head: z.string().regex(/^[0-9a-f]{40,64}$/),
+});
+export type BranchReviewRange = z.infer<typeof branchReviewRangeSchema>;
+/** A shared comparison remains addressable after its branch leaves GitButler. */
+export const sharedComparisonInputSchema = branchReviewRangeSchema.extend({
+  threadId: z.string().min(1).optional(),
+});
+export type SharedComparisonInput = z.infer<typeof sharedComparisonInputSchema>;
+export const localComparisonSchema = branchReviewRangeSchema.extend({
+  hostId: z.string().min(1),
+  path: z.string().min(1),
+});
+export type LocalComparison = z.infer<typeof localComparisonSchema>;
+
+export function sharedComparisonSubPath(range: SharedComparisonInput): string {
+  return `shared/${range.id}/${range.base}/${range.head}${range.threadId ? `/${encodeURIComponent(range.threadId)}` : ""}`;
+}
+
+export function parseSharedComparisonSubPath(subPath: string): SharedComparisonInput | null {
+  const parts = subPath.replace(/^\/+|\/+$/g, "").split("/");
+  if (parts[0] !== "shared" || parts.length < 4 || parts.length > 5) return null;
+  try {
+    const parsed = sharedComparisonInputSchema.safeParse({
+      id: parts[1],
+      base: parts[2],
+      head: parts[3],
+      ...(parts[4] ? { threadId: decodeURIComponent(parts[4]) } : {}),
+    });
+    return parsed.success ? parsed.data : null;
+  } catch {
+    return null;
+  }
+}
+export const branchReviewedSchema = z.strictObject({ paths: z.array(z.string()) });
+export type BranchReviewed = z.infer<typeof branchReviewedSchema>;
+export const BRANCH_REVIEW_CHANNEL = "branch-review";
+
+export function branchReviewRange(
+  branch: Pick<LocalBranch, "id" | "base" | "head">,
+): BranchReviewRange {
+  return { id: branch.id, base: branch.base, head: branch.head };
+}
 
 export type BranchRoute = { id: string; tab: BranchTab };
 
@@ -426,14 +483,85 @@ export const changedFileSchema = z.object({
 });
 export type ChangedFile = z.infer<typeof changedFileSchema>;
 
+const commitOidSchema = z.string().regex(/^[0-9a-f]{40}(?:[0-9a-f]{24})?$/, "Not a commit id.");
+
+/**
+ * Where both sides of a diff's files are read, pinned by commit so a file's
+ * preview shows the very comparison its patch does. A pull request's base
+ * side is the merge base of `base` and `head`, as GitHub diffs it; a local
+ * branch's is `base` itself.
+ */
+export const comparisonSchema = z.discriminatedUnion("kind", [
+  z.strictObject({
+    kind: z.literal("github"),
+    account: accountSchema,
+    owner: z.string().regex(/^[A-Za-z0-9_.-]+$/),
+    repo: z.string().regex(/^[A-Za-z0-9_.-]+$/),
+    /** `owner/repo` the head commits were pushed to: a fork's own Git LFS store holds its files. */
+    headRepository: z
+      .string()
+      .regex(/^[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+$/)
+      .nullable(),
+    base: commitOidSchema,
+    head: commitOidSchema,
+  }),
+  z.strictObject({
+    kind: z.literal("local"),
+    hostId: z.string().min(1).max(256),
+    path: z.string().min(1).max(4096),
+    base: commitOidSchema,
+    head: commitOidSchema,
+  }),
+]);
+export type Comparison = z.infer<typeof comparisonSchema>;
+export type ComparisonSide = "base" | "head";
+
 export const changedFilesSchema = z.object({
   /** The head commit these patches belong to. */
   headRefOid: z.string(),
   /** The base branch these patches compare against. */
   baseRefName: z.string(),
+  /** Where previews read whole files. Null when the read could not pin both commits. */
+  comparison: comparisonSchema.nullable(),
   files: z.array(changedFileSchema),
 });
 export type ChangedFiles = z.infer<typeof changedFilesSchema>;
+
+/** A Git LFS pointer's object. */
+export const lfsObjectSchema = z.strictObject({
+  oid: z.string().regex(/^[0-9a-f]{64}$/),
+  size: z.number().int().nonnegative(),
+});
+export type LfsObject = z.infer<typeof lfsObjectSchema>;
+
+/** What one side of a changed file holds, read without its content. */
+export const blobDescriptorSchema = z.discriminatedUnion("kind", [
+  /** Not in that commit: the file was added or deleted. */
+  z.strictObject({ kind: z.literal("missing") }),
+  z.strictObject({
+    kind: z.literal("blob"),
+    /** The bytes Git stores: a pointer's own size for a Git LFS file. */
+    size: z.number().int().nonnegative(),
+    lfs: lfsObjectSchema.nullable(),
+  }),
+  z.strictObject({ kind: z.literal("symlink"), target: z.string() }),
+  z.strictObject({ kind: z.literal("submodule") }),
+]);
+export type BlobDescriptor = z.infer<typeof blobDescriptorSchema>;
+
+export const fileBlobsSchema = z.strictObject({
+  base: blobDescriptorSchema,
+  head: blobDescriptorSchema,
+});
+export type FileBlobs = z.infer<typeof fileBlobsSchema>;
+
+/** A Unity asset's change as objects and properties, or why only its text diff shows. */
+export const unityPreviewSchema = z.discriminatedUnion("state", [
+  z.strictObject({ state: z.literal("objects"), diff: unityDiffSchema }),
+  z.strictObject({ state: z.literal("meta"), diff: unityMetaDiffSchema }),
+  z.strictObject({ state: z.literal("unavailable"), reason: z.string() }),
+]);
+export type UnityPreview = z.infer<typeof unityPreviewSchema>;
 
 // ── Unpublished branches ─────────────────────────────────────────────────
 
@@ -504,6 +632,43 @@ export const checksSchema = z.object({
   checks: z.array(checkSchema),
 });
 export type Checks = z.infer<typeof checksSchema>;
+
+/** True while GitHub still has a check running, so readers keep polling. */
+export function checksRunning(data: Checks | undefined): boolean {
+  return (
+    data?.state === "pending" || (data?.checks.some((check) => check.state === "pending") ?? false)
+  );
+}
+
+// ── Pull request watches ─────────────────────────────────────────────────
+
+/**
+ * A pull request an agent watches from its thread, as the server's latest
+ * read found it. The card above the thread's composer shows it.
+ */
+export const prWatchSchema = z.object({
+  ref: prRefSchema,
+  account: accountSchema,
+  url: z.string(),
+  title: z.string(),
+  state: prStateSchema,
+  /** GitHub's `mergeStateStatus`: `CLEAN`, `BEHIND`, `DIRTY`, `BLOCKED`, and so on. */
+  mergeState: z.string().nullable(),
+  checks: checksSchema,
+  startedAt: z.string(),
+  polledAt: z.string(),
+  /** Why the latest read failed. The rest is the read before it. */
+  error: z.string().nullable(),
+  /** The watch stopped and its last news has not reached the thread yet. */
+  ended: z.boolean(),
+});
+export type PrWatch = z.infer<typeof prWatchSchema>;
+
+export const prWatchesSchema = z.object({ watches: z.array(prWatchSchema) });
+export type PrWatches = z.infer<typeof prWatchesSchema>;
+
+/** Realtime channel the server publishes `{ threadId }` on when a thread's watches change. */
+export const PR_WATCH_CHANNEL = "pr-watch";
 
 // ── bb reviews and linked threads ─────────────────────────────────────
 

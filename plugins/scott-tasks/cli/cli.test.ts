@@ -841,7 +841,7 @@ describe("bb tasks CLI", () => {
           "--reasoning",
           "high",
           "--service-tier",
-          "fast",
+          "ultrafast",
           "--permission",
           "accept-edits",
           "--environment",
@@ -861,7 +861,7 @@ describe("bb tasks CLI", () => {
       providerId: "codex",
       modelId: "gpt-5.6-sol",
       reasoningLevel: "high",
-      serviceTier: "fast",
+      serviceTier: "ultrafast",
       permissionMode: "accept-edits",
       environmentKind: "new-worktree",
       baseBranch: "main",
@@ -872,7 +872,26 @@ describe("bb tasks CLI", () => {
     expect(shown).toContain("Environment   worktree");
     expect(shown).toContain("Base branch   main");
     expect(shown).toContain("Machine       host_air");
-    expect(shown).toContain("Service tier  fast");
+    expect(shown).toContain("Service tier  ultrafast");
+
+    const conflicting = await harness.runCli([
+      "preset",
+      "update",
+      "CLI worker",
+      "--service-tier",
+      "fast",
+      "--clear-service-tier",
+    ]);
+    expect(conflicting).toMatchObject({
+      exitCode: 1,
+      stderr: "Cannot combine --service-tier and --clear-service-tier.\n",
+    });
+    // "none" used to clear the tier; saving it as a tier would fail only at dispatch.
+    const none = await harness.runCli(["preset", "update", "CLI worker", "--service-tier", "none"]);
+    expect(none).toMatchObject({
+      exitCode: 1,
+      stderr: '"none" is not a service tier. Use --clear-service-tier to remove it.\n',
+    });
 
     const updated = JSON.parse(
       stdout(
@@ -882,8 +901,7 @@ describe("bb tasks CLI", () => {
           "CLI worker",
           "--reasoning",
           "ultra",
-          "--service-tier",
-          "none",
+          "--clear-service-tier",
           "--name",
           "CLI reviewer",
           "--environment",
@@ -1290,37 +1308,36 @@ describe("bb tasks CLI", () => {
                   : null,
           }),
         },
-        environments: {
-          pullRequest: async ({ environmentId }: { environmentId: string }) =>
-            environmentId === "env_absent"
-              ? { outcome: "absent" }
-              : {
-                  outcome: "available",
-                  pullRequest: {
-                    number: 12,
-                    title: "BB-15 Show PRs in tasks",
-                    state: "draft",
-                    url: "https://github.com/acme/bb/pull/12",
-                    baseRefName: "main",
-                    headRefName: "bb/bb-15",
-                    updatedAt: "2026-07-16T10:00:00.000Z",
-                    checks: {
-                      state: "pending",
-                      totalCount: 1,
-                      passedCount: 0,
-                      failedCount: 0,
-                      pendingCount: 1,
-                    },
-                    review: { state: "none", reviewRequestCount: 0 },
-                    mergeability: {
-                      state: "draft",
-                      mergeStateStatus: null,
-                      mergeable: null,
-                    },
-                    attention: "draft",
+        plugins: githubPrStatusRpc((environmentId) =>
+          environmentId === "env_absent"
+            ? { outcome: "absent" }
+            : {
+                outcome: "available",
+                pullRequest: {
+                  number: 12,
+                  title: "BB-15 Show PRs in tasks",
+                  state: "draft",
+                  url: "https://github.com/acme/bb/pull/12",
+                  baseRefName: "main",
+                  headRefName: "bb/bb-15",
+                  updatedAt: "2026-07-16T10:00:00.000Z",
+                  checks: {
+                    state: "pending",
+                    totalCount: 1,
+                    passedCount: 0,
+                    failedCount: 0,
+                    pendingCount: 1,
                   },
+                  review: { state: "none", reviewRequestCount: 0 },
+                  mergeability: {
+                    state: "draft",
+                    mergeStateStatus: null,
+                    mergeable: null,
+                  },
+                  attention: "draft",
                 },
-        },
+              },
+        ),
       },
     });
     await plugin(bb);
@@ -1365,12 +1382,10 @@ describe("bb tasks CLI", () => {
             environmentId: "env_down",
           }),
         },
-        environments: {
-          pullRequest: async () => ({
-            outcome: "unavailable",
-            message: "gh pr view failed: authentication required",
-          }),
-        },
+        plugins: githubPrStatusRpc(() => ({
+          outcome: "unavailable",
+          message: "gh pr view failed: authentication required",
+        })),
       },
     });
     await plugin(bb);
@@ -1496,6 +1511,18 @@ describe("bb tasks CLI", () => {
           expect.objectContaining({ id: attachment.id }),
           expect.objectContaining({ id: commentAttachment.id }),
         ]),
+      );
+      const shownWithCommentAttachment = JSON.parse(
+        stdout(await harness.runCli(["show", "FILE-1", "--json"])),
+      );
+      expect(
+        shownWithCommentAttachment.attachments.map((entry: { id: string }) => entry.id).sort(),
+      ).toEqual([attachment.id, pngAttachment.id].sort());
+      expect(shownWithCommentAttachment.comments).toContainEqual(
+        expect.objectContaining({
+          id: comment.id,
+          attachments: [expect.objectContaining({ id: commentAttachment.id })],
+        }),
       );
 
       stdout(
@@ -1674,8 +1701,8 @@ describe("bb tasks CLI", () => {
       sdk: {
         hosts: {
           list: async () => [
-            { id: "host_mac", name: "Personal Mac" },
-            { id: "host_server", name: "codex@cardinal" },
+            { id: "host_mac", name: "Local Mac" },
+            { id: "host_server", name: "linux-builder" },
           ],
         },
         threads: {
@@ -1708,7 +1735,7 @@ describe("bb tasks CLI", () => {
             "--file",
             "./shot.png",
             "--machine",
-            "Personal Mac",
+            "Local Mac",
             "--json",
           ],
           macShell,
@@ -1729,7 +1756,7 @@ describe("bb tasks CLI", () => {
       error: {
         code: "machine_required",
         message: "file paths outside a bb thread need --machine <id-or-name>",
-        hint: "enrolled machines: Personal Mac, codex@cardinal",
+        hint: "enrolled machines: Local Mac, linux-builder",
       },
     });
     const outNoThread = await harness.runCli(
@@ -1755,7 +1782,7 @@ describe("bb tasks CLI", () => {
       "--file",
       "shot.png",
       "--machine",
-      "Personal Mac",
+      "Local Mac",
     ]);
     expect(relativeWithoutCwd.exitCode).toBe(1);
     expect(relativeWithoutCwd.stderr).toContain(
@@ -1814,8 +1841,8 @@ describe("bb tasks CLI", () => {
       sdk: {
         hosts: {
           list: async () => [
-            { id: "host_server", name: "codex@cardinal" },
-            { id: "host_mac", name: "Personal Mac" },
+            { id: "host_server", name: "linux-builder" },
+            { id: "host_mac", name: "Local Mac" },
           ],
         },
         threads: {
@@ -1839,7 +1866,7 @@ describe("bb tasks CLI", () => {
     const serverThread = { threadId: "thr_server", cwd: "/home/codex/git/bb-plugins" };
 
     const relative = await harness.runCli(
-      ["attachment", "add", "CRS-1", "--file", "./shot.png", "--machine", "Personal Mac", "--json"],
+      ["attachment", "add", "CRS-1", "--file", "./shot.png", "--machine", "Local Mac", "--json"],
       serverThread,
     );
     expect(relative.exitCode).toBe(1);
@@ -1855,13 +1882,13 @@ describe("bb tasks CLI", () => {
 
     stdout(
       await harness.runCli(
-        ["attachment", "add", "CRS-1", "--file", "/Users/me/shot.png", "--machine", "Personal Mac"],
+        ["attachment", "add", "CRS-1", "--file", "/Users/me/shot.png", "--machine", "Local Mac"],
         serverThread,
       ),
     );
     stdout(
       await harness.runCli(
-        ["attachment", "add", "CRS-1", "--file", "notes.md", "--machine", "codex@cardinal"],
+        ["attachment", "add", "CRS-1", "--file", "notes.md", "--machine", "linux-builder"],
         serverThread,
       ),
     );
@@ -2076,3 +2103,15 @@ describe("bb tasks CLI", () => {
     await harness.dispose();
   });
 });
+
+function githubPrStatusRpc(lookup: (environmentId: string) => unknown) {
+  return {
+    async callRpc<TOutput>(args: {
+      input?: unknown;
+      outputSchema: { parse(value: unknown): TOutput };
+    }): Promise<TOutput> {
+      const { keys } = args.input as { keys: string[] };
+      return args.outputSchema.parse(Object.fromEntries(keys.map((key) => [key, lookup(key)])));
+    },
+  };
+}

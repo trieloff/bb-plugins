@@ -1,7 +1,7 @@
 import { z } from "zod";
 
 /**
- * The bb-kit RPC tunnel between the panel and the in-process Hono app
+ * The RPC tunnel between the panel and the in-process Hono app
  * (design §3.2). `path` is relative to `/reviews-api` and includes the query.
  */
 export const API_ORIGIN = "http://whiteboard.local";
@@ -41,6 +41,8 @@ export const infoInput = z.strictObject({
 export type InfoInput = z.infer<typeof infoInput>;
 
 export const infoOutput = z.object({
+  /** Canonical identity for a thread-scoped alias, including restored legacy tabs. */
+  sessionId: z.string().optional(),
   appVersion: z.string(),
   softwareMapEnabled: z.boolean(),
   scratchpadEnabled: z.boolean(),
@@ -50,9 +52,13 @@ export const infoOutput = z.object({
 export type InfoOutput = z.infer<typeof infoOutput>;
 
 /** A mounted panel renews the engine's worktree interest lease this often (`interest`)... */
-export const WATCH_HEARTBEAT_MS = 30_000;
-/** ...and the engine lets the lease lapse this long after the last renewal or watch read. */
-export const UI_INTEREST_TTL_MS = 90_000;
+export const WATCH_HEARTBEAT_MS = 60_000;
+/**
+ * ...and the engine lets the lease lapse this long after the last renewal or
+ * watch read: two beats and slack, so one failed renewal cannot let it lapse
+ * under an open panel.
+ */
+export const UI_INTEREST_TTL_MS = 2 * WATCH_HEARTBEAT_MS + 30_000;
 
 /** `interest` answers nothing; the call is the renewal. */
 export const interestOutput = z.object({});

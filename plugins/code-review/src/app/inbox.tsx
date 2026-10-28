@@ -1,8 +1,8 @@
 import { useEffect, useId, useRef, useState } from "react";
 import type { ClipboardEvent, KeyboardEvent, ReactNode } from "react";
 import { experimental_Icon as Icon, useBbNavigate } from "@get-bb/plugin-sdk/app";
+import type { ExperimentalBadge } from "@get-bb/plugin-sdk/app";
 import {
-  INBOX_SECTIONS,
   branchSubPath,
   parsePrReference,
   prKey,
@@ -26,7 +26,8 @@ import { PANEL_PATH, absoluteTime, plural, relativeTime } from "./format.ts";
 import { useStoredChoice } from "./hooks/useStoredChoice.ts";
 import { cn, keepInView } from "./lib/utils.ts";
 import { Loading, Notice, RetryButton, Tip, errorText } from "./notice.tsx";
-import { rpc } from "./rpc.ts";
+import { useRpcQuery } from "./rpc.ts";
+import { SyncState, useReconcile, usePrPrefetch } from "./sync-state.tsx";
 import {
   AccountAvatar,
   Avatar,
@@ -40,11 +41,11 @@ import {
 
 /** How often the inbox asks GitHub again while anything showing it is mounted. */
 const INBOX_REFRESH_MS = 120_000;
-/** Every reader of the inbox passes these, so the page, the sidebar count, and the pin share one poll. */
+/** Every reader of the inbox passes these, so the page, the navigation badge, and the pin share one poll. */
 export const INBOX_QUERY = { staleTime: 30_000, refetchInterval: INBOX_REFRESH_MS } as const;
 
 export function useInbox() {
-  return rpc.inbox.useQuery(INBOX_QUERY);
+  return useRpcQuery("inbox", null, INBOX_QUERY);
 }
 
 /**
@@ -54,15 +55,15 @@ export function useInbox() {
 const LOCAL_BRANCHES_QUERY = { staleTime: 30_000, refetchInterval: INBOX_REFRESH_MS } as const;
 
 export function useLocalBranches() {
-  return rpc.localBranches.useQuery({}, LOCAL_BRANCHES_QUERY);
+  return useRpcQuery("localBranches", {}, LOCAL_BRANCHES_QUERY);
 }
 
 /** The inbox's tabs: the pull request queues, then branches with no pull request yet. */
-const INBOX_TABS = [...INBOX_SECTIONS, "unpublished"] as const;
+const INBOX_TABS = ["assigned", "authored", "unpublished"] as const;
 type InboxTab = (typeof INBOX_TABS)[number];
 
 const SECTIONS: readonly {
-  id: InboxSection;
+  id: Exclude<InboxSection, "team">;
   label: string;
   empty: { title: string; detail: string };
 }[] = [
@@ -71,15 +72,8 @@ const SECTIONS: readonly {
     label: "Assigned to me",
     empty: {
       title: "Nothing waiting on you",
-      detail: "Pull requests that request your review or are assigned to you show up here.",
-    },
-  },
-  {
-    id: "team",
-    label: "My team",
-    empty: {
-      title: "No team review requests",
-      detail: "Pull requests that request a review from one of your teams show up here.",
+      detail:
+        "Pull requests assigned to you or requesting your or your team’s review show up here.",
     },
   },
   {
@@ -105,19 +99,15 @@ export function needsReviewCount(inbox: InboxData): number {
   return waiting.size;
 }
 
-/** The sidebar row's trailing count. Nothing when no review is waiting, or GitHub is unreachable. */
-export function NeedsReviewCount() {
+/**
+ * The Review destination's navigation badge: how many pull requests wait for
+ * the viewer's review. None when nothing waits, or GitHub is unreachable.
+ */
+export function useNeedsReviewBadge(): ExperimentalBadge | null {
   const inbox = useInbox();
   const count = inbox.data ? needsReviewCount(inbox.data) : 0;
   if (count === 0) return null;
-  return (
-    <span
-      className="text-muted-foreground tabular-nums"
-      title={`${plural(count, "pull request")} waiting for your review`}
-    >
-      {count}
-    </span>
-  );
+  return { count, label: `${plural(count, "pull request")} waiting for your review` };
 }
 
 /** Opens a pull request as `account`, or as whichever account the page picks when none is given. */
@@ -178,8 +168,9 @@ export function Inbox({
   selectedBranch: string | null;
 }) {
   const inbox = useInbox();
+  useReconcile();
   const branches = useLocalBranches();
-  const { section, setTab, unpublished } = useInboxTab(branches);
+  const { section, setTab } = useInboxTab();
   const accounts = inbox.data?.accounts ?? [];
   // The account the reader last chose, kept across visits.
   const [chosenAccount, setAccount] = useStoredChoice(
@@ -195,8 +186,8 @@ export function Inbox({
     <div className="flex min-h-0 flex-1 flex-col">
       <header className="flex shrink-0 items-center gap-2 px-2.5 pt-2">
         <h2 className="min-w-0 flex-1 truncate font-semibold text-foreground">Pull requests</h2>
-        {accounts.length > 1 ? (
-          <AccountFilter accounts={accounts} value={account} onChange={setAccount} />
+        {inbox.data && accounts.length > 1 ? (
+          <AccountFilter inbox={inbox.data} value={account} onChange={setAccount} />
         ) : null}
         <Tip label="Refresh">
           <Button
@@ -219,6 +210,7 @@ export function Inbox({
           </Button>
         </Tip>
       </header>
+      <SyncState query={inbox} className="px-3 pt-1" />
       <PasteLink />
       {inbox.data && inbox.data.unavailable.length > 0 ? (
         <Notice tone="error" className="mx-2.5 mt-2" title="Some accounts could not load">
@@ -244,28 +236,36 @@ export function Inbox({
               value={id}
               label={label}
               title={label}
-              count={shown?.[id].length}
+              count={
+                shown
+                  ? id === "assigned"
+                    ? new Set(
+                        [...shown.assigned, ...shown.team].map((pr) => prKey(pr.ref).toLowerCase()),
+                      ).size
+                    : shown[id].length
+                  : undefined
+              }
             />
           ))}
-          {unpublished ? (
+          {
             <InboxTabTrigger
               value="unpublished"
               label="Unpublished"
               title="Unpublished branches"
               count={branches.data?.available ? branches.data.branches.length : undefined}
             />
-          ) : null}
+          }
         </TabsList>
         <div data-inbox-scroll className="min-h-0 flex-1 overflow-y-auto px-1.5 pt-1 pb-6">
           {/* The Unpublished tab says its own state, so the pull requests' waits for theirs. */}
           {section === "unpublished" && !shown ? null : (
             <SectionPanes inbox={inbox} shown={shown} selected={selected} />
           )}
-          {unpublished ? (
+          {
             <TabsContent value="unpublished" className="mt-0 focus-visible:ring-0">
               <Unpublished query={branches} selected={selectedBranch} />
             </TabsContent>
-          ) : null}
+          }
         </div>
       </Tabs>
     </div>
@@ -273,18 +273,11 @@ export function Inbox({
 }
 
 /**
- * The open tab, as the reader last chose it, kept across visits. Unpublished
- * shows once GitButler answers. A reader who left it open keeps it while the
- * first read is out, instead of seeing it jump in later.
+ * Every queue remains selectable during discovery, including Unpublished.
  */
-function useInboxTab(branches: ReturnType<typeof useLocalBranches>) {
-  const [chosen, setTab] = useStoredChoice("inbox-section", INBOX_TABS, "assigned");
-  const unpublished =
-    branches.data?.available === true ||
-    branches.isError ||
-    (branches.isPending && chosen === "unpublished");
-  const section = chosen === "unpublished" && !unpublished ? "assigned" : chosen;
-  return { section, setTab, unpublished };
+function useInboxTab() {
+  const [section, setTab] = useStoredChoice("inbox-section", INBOX_TABS, "assigned");
+  return { section, setTab };
 }
 
 function InboxTabTrigger({
@@ -351,11 +344,11 @@ function SectionPanes({
  * Only there when gh is signed in to more than one.
  */
 function AccountFilter({
-  accounts,
+  inbox,
   value,
   onChange,
 }: {
-  accounts: string[];
+  inbox: InboxData;
   value: string;
   onChange: (account: string) => void;
 }) {
@@ -363,16 +356,33 @@ function AccountFilter({
   const name = useId();
   // Arrow keys walk a radio group, choosing as they go, so only a click or Space closes it.
   const walking = useRef(false);
-  const choices = [ALL_ACCOUNTS, ...accounts];
+  const { accounts } = inbox;
+  const filtered = value !== ALL_ACCOUNTS;
+  const choices = [ALL_ACCOUNTS, ...accounts].map((choice) => ({
+    choice,
+    waiting: needsReviewCount(inboxFor(inbox, choice)),
+    // What sets the account apart: gh's active one opens pasted links; a failed one shows nothing.
+    detail: inbox.unavailable.some((each) => sameAccount(each.account, choice))
+      ? "Could not load"
+      : choice === accounts[0]
+        ? "Active gh account"
+        : null,
+  }));
   return (
     <Popover open={open} onOpenChange={setOpen}>
       <PopoverTrigger asChild>
         <button
           type="button"
-          aria-label={`Accounts: ${value === ALL_ACCOUNTS ? "all" : value}`}
-          className="flex h-6 min-w-0 shrink items-center gap-1 rounded-md px-1.5 text-[11px] text-muted-foreground hover:bg-state-hover hover:text-foreground focus-visible:ring-1 focus-visible:ring-ring focus-visible:outline-none"
+          aria-label={`Accounts: ${filtered ? value : "all"}`}
+          className={cn(
+            "flex h-6 min-w-0 shrink items-center gap-1 rounded-md px-1.5 text-[11px] hover:bg-state-hover hover:text-foreground focus-visible:ring-1 focus-visible:ring-ring focus-visible:outline-none",
+            // A narrowed inbox reads as a set filter, so it is never mistaken for everything.
+            filtered ? "bg-secondary text-foreground" : "text-muted-foreground",
+          )}
         >
-          {value === ALL_ACCOUNTS ? (
+          {filtered ? (
+            <AccountAvatar login={value} className="size-3.5" />
+          ) : (
             <span className="flex shrink-0 -space-x-1">
               {accounts.slice(0, 3).map((login) => (
                 <AccountAvatar
@@ -382,20 +392,24 @@ function AccountFilter({
                 />
               ))}
             </span>
-          ) : (
-            <AccountAvatar login={value} className="size-3.5" />
           )}
-          <span className="truncate">{value === ALL_ACCOUNTS ? "All accounts" : value}</span>
+          <span className="truncate">{filtered ? value : "All accounts"}</span>
           <Icon name="ChevronDown" className="size-3 shrink-0" aria-hidden />
         </button>
       </PopoverTrigger>
-      <PopoverContent align="end" mobileTitle="Accounts" className="w-52 p-1 text-xs">
+      <PopoverContent align="end" mobileTitle="Accounts" className="w-60 p-1 text-xs">
         <fieldset>
-          <legend className="sr-only">Show pull requests for</legend>
-          {choices.map((choice) => (
+          <legend className="px-2 pt-1 pb-1.5 text-[11px] text-muted-foreground">
+            Show pull requests for
+          </legend>
+          {choices.map(({ choice, waiting, detail }, i) => (
             <label
               key={choice}
-              className="flex w-full cursor-pointer items-center gap-2 rounded px-2 py-1.5 text-left hover:bg-secondary has-[:focus-visible]:bg-secondary"
+              className={cn(
+                "flex w-full cursor-pointer items-center gap-2 rounded px-2 py-1.5 text-left hover:bg-secondary has-[:focus-visible]:bg-secondary",
+                // A rule sets the whole apart from the single accounts.
+                choice === ALL_ACCOUNTS && "mb-1 rounded-b-none border-b border-border",
+              )}
             >
               <input
                 type="radio"
@@ -403,6 +417,9 @@ function AccountFilter({
                 value={choice}
                 checked={choice === value}
                 className="sr-only"
+                // The name stays the account; its note and count describe it.
+                aria-label={choice === ALL_ACCOUNTS ? "All accounts" : choice}
+                aria-describedby={`${name}-${i}-detail ${name}-${i}-count`}
                 onKeyDown={(event) => {
                   walking.current = event.key.startsWith("Arrow");
                 }}
@@ -413,14 +430,43 @@ function AccountFilter({
                 }}
               />
               {choice === ALL_ACCOUNTS ? (
-                <Icon name="Users" className="size-4 text-muted-foreground" aria-hidden />
+                <span className="flex size-5 shrink-0 items-center justify-center">
+                  <Icon name="Users" className="size-4 text-muted-foreground" aria-hidden />
+                </span>
               ) : (
-                <AccountAvatar login={choice} className="size-4" />
+                <AccountAvatar login={choice} className="size-5" />
               )}
-              <span className="min-w-0 flex-1 truncate">
-                {choice === ALL_ACCOUNTS ? "All accounts" : choice}
+              <span className="flex min-w-0 flex-1 flex-col">
+                <span className="truncate text-foreground">
+                  {choice === ALL_ACCOUNTS ? "All accounts" : choice}
+                </span>
+                {detail ? (
+                  <span
+                    id={`${name}-${i}-detail`}
+                    className={cn(
+                      "truncate text-[11px]",
+                      detail === "Could not load" ? "text-warning-text" : "text-muted-foreground",
+                    )}
+                  >
+                    {detail}
+                  </span>
+                ) : null}
               </span>
-              {choice === value ? <Icon name="Check" className="size-3.5" aria-hidden /> : null}
+              {waiting > 0 ? (
+                <span
+                  id={`${name}-${i}-count`}
+                  className="shrink-0 text-muted-foreground tabular-nums"
+                  title={`${plural(waiting, "pull request")} waiting for review`}
+                >
+                  {waiting}
+                  <span className="sr-only"> waiting for review</span>
+                </span>
+              ) : null}
+              <Icon
+                name="Check"
+                className={cn("size-3.5 shrink-0", choice !== value && "invisible")}
+                aria-hidden
+              />
             </label>
           ))}
         </fieldset>
@@ -518,7 +564,14 @@ function SectionRows({
   selected: PrRef | null;
   empty: { title: string; detail: string };
 }) {
-  const prs = inbox[section];
+  const prs =
+    section === "assigned"
+      ? [
+          ...new Map(
+            [...inbox.assigned, ...inbox.team].map((pr) => [prKey(pr.ref).toLowerCase(), pr]),
+          ).values(),
+        ]
+      : inbox[section];
   if (prs.length === 0) {
     return (
       <div className="flex flex-col items-center px-4 py-10 text-center text-muted-foreground">
@@ -541,17 +594,20 @@ function Group({
   label,
   icon,
   hidden = false,
+  repo = false,
   children,
 }: {
   label: string;
   icon?: string;
   hidden?: boolean;
+  repo?: boolean;
   children: ReactNode;
 }) {
   const id = useId();
+  const Heading = repo ? "h4" : "h3";
   return (
     <section aria-labelledby={id} className="mt-1.5">
-      <h3
+      <Heading
         id={id}
         className={cn(
           "flex items-center gap-1 px-1.5 pt-1.5 pb-1 text-[11px] font-medium text-subtle-foreground",
@@ -560,7 +616,7 @@ function Group({
       >
         {icon ? <Icon name={icon} className="size-3" aria-hidden /> : null}
         {label}
-      </h3>
+      </Heading>
       {children}
     </section>
   );
@@ -595,20 +651,28 @@ function Rows({
   prs: readonly InboxPr[];
   selected: PrRef | null;
 }) {
-  return (
-    <ul className="flex flex-col gap-px">
-      {prs.map((pr) => (
-        <li key={prKey(pr.ref)}>
-          <Row
-            pr={pr}
-            selected={selected !== null && sameRef(selected, pr.ref)}
-            pinned={inbox.pinned.some((item) => sameRef(item.ref, pr.ref))}
-            showAccount={inbox.accounts.length > 1}
-          />
-        </li>
-      ))}
-    </ul>
-  );
+  const repos = new Map<string, InboxPr[]>();
+  for (const pr of prs) {
+    const key = `${pr.ref.owner}/${pr.ref.repo}`;
+    const group = repos.get(key) ?? [];
+    group.push(pr);
+    repos.set(key, group);
+  }
+  return [...repos].map(([repo, items]) => (
+    <Group key={repo} label={repo} repo>
+      <ul className="flex flex-col gap-px">
+        {items.map((pr) => (
+          <li key={prKey(pr.ref)}>
+            <Row
+              pr={pr}
+              selected={selected !== null && sameRef(selected, pr.ref)}
+              pinned={inbox.pinned.some((item) => sameRef(item.ref, pr.ref))}
+            />
+          </li>
+        ))}
+      </ul>
+    </Group>
+  ));
 }
 
 /** What the row says about review: the verdict on the account's own work, or its part in someone else's. */
@@ -624,10 +688,12 @@ function RowReview({ pr }: { pr: InboxPr }) {
 function RowButton({
   selected,
   onOpen,
+  onInterest,
   children,
 }: {
   selected: boolean;
   onOpen: () => void;
+  onInterest?: () => void;
   children: ReactNode;
 }) {
   const ref = useRef<HTMLButtonElement>(null);
@@ -644,6 +710,8 @@ function RowButton({
       data-inbox-row
       aria-current={selected ? "page" : undefined}
       onClick={onOpen}
+      onMouseEnter={onInterest}
+      onFocus={onInterest}
       onKeyDown={moveFocus}
       className={cn(
         "flex w-full cursor-pointer flex-col gap-1 rounded-md px-2 py-2 text-left outline-none",
@@ -656,31 +724,29 @@ function RowButton({
   );
 }
 
-function Row({
-  pr,
-  selected,
-  pinned,
-  showAccount,
-}: {
-  pr: InboxPr;
-  selected: boolean;
-  pinned: boolean;
-  /** gh has several accounts, so the row says which one it waits on. */
-  showAccount: boolean;
-}) {
+function Row({ pr, selected, pinned }: { pr: InboxPr; selected: boolean; pinned: boolean }) {
   const open = useOpenPr();
+  const prefetch = usePrPrefetch();
   return (
-    <RowButton selected={selected} onOpen={() => open(pr.ref, pr.account)}>
-      <span className="flex w-full items-center gap-1 text-[11px] text-muted-foreground">
-        {showAccount ? (
-          <span className="inline-flex shrink-0" title={`As ${pr.account}`}>
-            <AccountAvatar login={pr.account} className="size-3" />
-            <span className="sr-only">As {pr.account}, </span>
-          </span>
-        ) : null}
-        <span className="min-w-0 truncate">
-          {pr.ref.owner}/{pr.ref.repo}
+    <RowButton
+      selected={selected}
+      onOpen={() => open(pr.ref, pr.account)}
+      onInterest={() => prefetch(pr)}
+    >
+      {/* Title first, as the thing to recognise; when it changed sits beside it. */}
+      <span className="flex w-full items-start gap-2">
+        <span className="line-clamp-2 min-w-0 flex-1 leading-snug font-medium text-foreground [overflow-wrap:anywhere]">
+          {pr.title}
         </span>
+        <time
+          dateTime={pr.updatedAt}
+          title={`Updated ${absoluteTime(pr.updatedAt)}`}
+          className="shrink-0 pt-px text-[11px] text-subtle-foreground"
+        >
+          {relativeTime(pr.updatedAt)}
+        </time>
+      </span>
+      <span className="flex w-full items-center gap-1 text-[11px] text-muted-foreground">
         <span className="shrink-0 tabular-nums">#{pr.ref.number}</span>
         {pinned ? (
           <span className="inline-flex shrink-0">
@@ -688,25 +754,17 @@ function Row({
             <span className="sr-only">Pinned</span>
           </span>
         ) : null}
-        <time
-          dateTime={pr.updatedAt}
-          title={`Updated ${absoluteTime(pr.updatedAt)}`}
-          className="ms-auto shrink-0 ps-2 text-subtle-foreground"
-        >
-          {relativeTime(pr.updatedAt)}
-        </time>
-      </span>
-      <span className="line-clamp-2 leading-snug font-medium text-foreground [overflow-wrap:anywhere]">
-        {pr.title}
-      </span>
-      <span className="flex w-full items-center gap-1.5 text-[11px] text-muted-foreground">
         {pr.author ? (
-          <span className="flex min-w-0 items-center gap-1">
+          // The repo tells same-titled pull requests apart, so the author gives way first.
+          <span className="flex min-w-0 shrink-[3] items-center gap-1">
+            <span className="text-subtle-foreground" aria-hidden>
+              ·
+            </span>
             <Avatar login={pr.author.login} url={pr.author.avatarUrl} className="size-3.5" />
             <span className="truncate">{pr.author.login}</span>
           </span>
         ) : null}
-        <span className="ms-auto flex shrink-0 items-center gap-1.5">
+        <span className="ms-auto flex shrink-0 items-center gap-1.5 ps-2">
           {pr.isDraft || pr.state !== "open" ? (
             <PrStateBadge state={pr.state} isDraft={pr.isDraft} />
           ) : null}
@@ -758,6 +816,17 @@ function Unpublished({
       </ul>
     );
   }
+  if (branches && !branches.available) {
+    return (
+      <Notice
+        tone="info"
+        title="Unpublished branches unavailable"
+        action={<RetryButton onRetry={() => void query.refetch()} />}
+      >
+        {branches.reason}
+      </Notice>
+    );
+  }
   if (query.isError) {
     return (
       <Notice
@@ -780,7 +849,6 @@ function Unpublished({
  */
 export function UnpublishedOnly({ selected }: { selected: string | null }) {
   const query = useLocalBranches();
-  if (query.data && !query.data.available) return null;
   return (
     <section aria-label="Unpublished branches" className="flex min-h-0 flex-col px-1.5">
       <h2 className="px-1 pt-1 font-semibold text-foreground">Unpublished branches</h2>
@@ -797,26 +865,29 @@ function BranchRow({ branch, selected }: { branch: LocalBranch; selected: boolea
       selected={selected}
       onOpen={() => navigate.toPluginPanel(PANEL_PATH, { subPath: branchSubPath(branch.id) })}
     >
+      {/* Laid out like a pull request row: what it is first, when beside it. */}
+      <span className="flex w-full items-start gap-2">
+        <span
+          className="min-w-0 flex-1 truncate font-mono leading-snug font-medium text-foreground"
+          translate="no"
+          title={branch.branch}
+        >
+          {branch.branch}
+        </span>
+        <time
+          dateTime={newest}
+          title={`Last commit ${absoluteTime(newest)}`}
+          className="shrink-0 pt-px text-[11px] text-subtle-foreground"
+        >
+          {relativeTime(newest)}
+        </time>
+      </span>
       <span className="flex w-full items-center gap-1 text-[11px] text-muted-foreground">
         <span className="min-w-0 truncate">{branch.repoName}</span>
         <span aria-hidden>·</span>
         <span className="min-w-0 shrink-[2] truncate" title={`${branch.machine}:${branch.path}`}>
           {branch.machine}
         </span>
-        <time
-          dateTime={newest}
-          title={`Last commit ${absoluteTime(newest)}`}
-          className="ms-auto shrink-0 ps-2 text-subtle-foreground"
-        >
-          {relativeTime(newest)}
-        </time>
-      </span>
-      <span
-        className="truncate font-mono leading-snug font-medium text-foreground"
-        translate="no"
-        title={branch.branch}
-      >
-        {branch.branch}
       </span>
       <span className="flex w-full items-center gap-1.5 text-[11px] text-muted-foreground">
         <span className="shrink-0 tabular-nums">{plural(branch.commits.length, "commit")}</span>

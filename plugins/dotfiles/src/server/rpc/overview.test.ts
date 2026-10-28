@@ -9,20 +9,29 @@ test("builds the overview from static files, discovered skills, and git state", 
     inspect: async (target) =>
       cleanRepo(target, {
         branch: "feature",
-        entries: [{ status: "M", path: ".dotfiles/mcp.json" }],
+        entries: [
+          { status: "M", path: ".dotfiles/mcp.json" },
+          {
+            status: "M",
+            path: ".dotfiles/.agents/plugins/scott-engineering/skills/dev/playbooks/feature.md",
+          },
+        ],
         skills: [
           { path: ".dotfiles/.agents/skills/example/SKILL.md", title: "example" },
           { path: ".dotfiles/.agents/skills/Foo_Bar/SKILL.md", title: "Foo_Bar" },
         ],
-        missingPaths: ["mise.linux.toml"],
+        missingPaths: [
+          "mise.linux.toml",
+          ".dotfiles/.agents/plugins/scott-engineering/skills/dev/playbooks/bug-fix.md",
+        ],
       }),
   });
 
-  const result = await overview.execute(ctx, {});
+  const result = await overview(ctx, {});
 
   assert.equal(result.state, "ready");
   if (result.state !== "ready") return;
-  assert.deepEqual(result.host, { id: "host_server", name: "codex@cardinal" });
+  assert.deepEqual(result.host, { id: "host_server", name: "linux-builder" });
   assert.equal(result.repoPath, "/dotfiles");
   assert.equal(result.repoExists, true);
   assert.equal(result.branch, "feature");
@@ -46,6 +55,11 @@ test("builds the overview from static files, discovered skills, and git state", 
     ],
   });
   assert.equal(result.groups[0]?.files[0]?.dirty, true);
+  const workflows = result.groups.find((group) => group.id === "workflows");
+  assert.ok(workflows);
+  assert.equal(workflows.files.find((file) => file.title === "Feature")?.dirty, true);
+  assert.equal(workflows.files.find((file) => file.title === "Bug fix")?.exists, false);
+  assert.ok(workflows.files.every((file) => file.removeSkillName === undefined));
   assert.equal(
     result.groups.flatMap((group) => group.files).find((file) => file.path === "mise.linux.toml")
       ?.exists,
@@ -57,22 +71,22 @@ test("reads the machine the panel asked for", async () => {
   const ctx = createFakeContext({
     inspect: async (target) =>
       cleanRepo(target, {
-        repoPath: target.hostId === "host_mac" ? "/Users/scott/git/dotfiles" : "/dotfiles",
+        repoPath: target.hostId === "host_mac" ? "/Users/example/git/dotfiles" : "/dotfiles",
       }),
   });
 
-  const result = await overview.execute(ctx, { hostId: "host_mac" });
+  const result = await overview(ctx, { hostId: "host_mac" });
 
   assert.equal(result.state, "ready");
-  assert.deepEqual(result.host, { id: "host_mac", name: "Personal Mac" });
-  assert.equal(result.state === "ready" && result.repoPath, "/Users/scott/git/dotfiles");
+  assert.deepEqual(result.host, { id: "host_mac", name: "Local Mac" });
+  assert.equal(result.state === "ready" && result.repoPath, "/Users/example/git/dotfiles");
 });
 
 test("names an offline machine instead of reading it", async () => {
   const ctx = createFakeContext({
     target: async () => ({
       hostId: "host_mac",
-      hostName: "Personal Mac",
+      hostName: "Local Mac",
       connected: false,
       repoPath: "~/git/dotfiles",
     }),
@@ -81,9 +95,9 @@ test("names an offline machine instead of reading it", async () => {
     },
   });
 
-  assert.deepEqual(await overview.execute(ctx, { hostId: "host_mac" }), {
+  assert.deepEqual(await overview(ctx, { hostId: "host_mac" }), {
     state: "offline",
-    host: { id: "host_mac", name: "Personal Mac" },
+    host: { id: "host_mac", name: "Local Mac" },
   });
 });
 
@@ -98,7 +112,7 @@ test("returns a stable missing-repository overview", async () => {
       }),
   });
 
-  const result = await overview.execute(ctx, {});
+  const result = await overview(ctx, {});
 
   assert.equal(result.state, "ready");
   if (result.state !== "ready") return;

@@ -9,7 +9,7 @@
 
 **Point at the problem instead of describing it.**
 
-![bb 0.42.1+](https://img.shields.io/badge/bb-0.42.1%2B-88C0D0?style=flat-square)
+![bb 0.47+](https://img.shields.io/badge/bb-0.47%2B-88C0D0?style=flat-square)
 ![any platform](https://img.shields.io/badge/platform-any-3FA266?style=flat-square)
 ![no setup](https://img.shields.io/badge/setup-none-F1B467?style=flat-square)
 
@@ -35,7 +35,7 @@ per agent. The toolbar talks to bb's own origin, so annotating through
 | Surface                    | What it does                                                      |
 | -------------------------- | ----------------------------------------------------------------- |
 | Toolbar                    | Mounts over the whole bb app, on every route.                     |
-| Thread composer banner     | Shows the staged batch in every open thread and assigns it there. |
+| Composer action button     | Shows the staged batch in every open thread and assigns it there. |
 | `Agentation` nav panel     | The backlog: triage, reply, resolve, dismiss, and re-stage.       |
 | `agentation_*` agent tools | Nine tools for the read → fix → resolve loop.                     |
 | `bb agentation`            | The same operations from a shell.                                 |
@@ -75,7 +75,7 @@ set up.
 
 ## Usage
 
-**1. Point at it** — click the toolbar in the bottom-right corner of bb, then click
+**1. Point at it** — click Agentation in bb's sidebar footer, then click
 any element, including a plugin's own surface. Select several to annotate them
 together, write what should change, and press **Add**.
 
@@ -83,6 +83,8 @@ together, write what should change, and press **Add**.
 every open thread shows the same batch above its composer. Send one annotation
 from its row, mention it in the composer, or press **Send all** to send the full
 batch. A mention removes that annotation from staging when the message is sent.
+In a new-thread composer, **Send all** includes the staged annotations in your
+draft and submits it with the provider and environment selected in the composer.
 If the agent finishes without resolving it, the annotation returns to staging.
 
 Choose **When sending to an active thread** in Agentation settings. **Default**
@@ -103,7 +105,7 @@ where to look before it starts grepping.
 | ----------------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
 | `bb.route`                                | The bb route the annotation was taken on.                                                                                                                                               |
 | `bb.pluginId`                             | Owning plugin, or `null` for the bb app shell.                                                                                                                                          |
-| `bb.surface`                              | Public SDK surface such as `navPanel`, `composer.banners`, `experimental_threadList`, or `threadPanelAction.component`; `inline` / `overlay` for trusted custom content.                |
+| `bb.surface`                              | Public SDK surface such as `navPanel`, `composer.banners`, `experimental_tab`, or `experimental_threadAction`; `inline` / `overlay` for trusted custom content.                         |
 | `bb.surfaceId`                            | Registration/item id exposed by the surface, such as `inbox`; omitted on older annotations or when bb does not expose one.                                                              |
 | `bb.navigationItemId`                     | Sidebar row (`<pluginId>/<panelId>` or `__bb__/…`) when a navigation plugin drew the element. The row's entry comes from that plugin's `navPanel`.                                      |
 | `bb.pluginProvenance` / `bb.pluginSource` | Whether the owner ships with bb (`builtin`, such as the bundled `thread-list` and `navigation`) or was installed (`direct`, `catalog`), and its install source. Recorded by the server. |
@@ -134,8 +136,8 @@ usage. User errors (unknown id, missing reason) exit 1 with a hint.
 | --------------------------------- | ------------------------------------------- |
 | Days to keep resolved annotations | Retention for the nightly prune. Default 7. |
 
-Toolbar visibility is live state, not a setting. Toggle it with **Show toolbar**
-/ **Hide toolbar** in the panel header, or with `bb agentation toolbar off`.
+Toolbar visibility is live state, not a setting. Use **Toggle Agentation toolbar**
+in the sidebar footer, or `bb agentation toolbar off`.
 
 When Agentation has no saved theme, it starts with the opposite of bb's resolved
 theme: light on dark bb, dark on light bb. Agentation's own theme control then
@@ -143,8 +145,8 @@ saves your choice, and later bb theme changes do not replace it.
 
 ## Troubleshooting
 
-**The toolbar is not there.** Run `bb agentation toolbar on`, or use **Show
-toolbar** in the panel header.
+**The toolbar is not there.** Run `bb agentation toolbar on`, or use **Toggle
+Agentation toolbar** in the sidebar footer.
 
 **An agent resolved an annotation but the marker is still on the page.** The
 toolbar refreshes within about a second. While the annotation popup holds typed
