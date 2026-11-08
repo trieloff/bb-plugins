@@ -1,7 +1,7 @@
 import "./helpers/dom.ts";
 import { afterEach, describe, expect, mock, test } from "bun:test";
 import type { PluginContentScriptContext } from "@get-bb/plugin-sdk/app";
-import { mountLinkHints, setWindowedThreadOpener } from "../src/app/link-hints.ts";
+import { mountLinkHints, setBbNavigation } from "../src/app/link-hints.ts";
 
 function contextWith(signal: AbortSignal): PluginContentScriptContext {
   return { pluginId: "vimium", generation: 1, signal };
@@ -38,6 +38,49 @@ function pressKey(
     new KeyboardEvent("keydown", { key, bubbles: true, cancelable: true, ...init }),
   );
 }
+
+test("Escape then A activates Agentation from the composer without consuming normal typing", () => {
+  document.body.innerHTML =
+    "<div data-app-composer><textarea></textarea></div>" +
+    '<button aria-label="Toggle Agentation feedback mode">Feedback</button>';
+  const button = document.querySelector("button")!;
+  const editor = document.querySelector("textarea")!;
+  giveRect(button, 100, 100);
+  let activations = 0;
+  button.addEventListener("click", () => activations++);
+  const controller = newController();
+  const dispose = mountLinkHints(contextWith(controller.signal));
+  try {
+    expect(pressKey("a", editor)).toBe(true);
+    expect(activations).toBe(0);
+    pressKey("Escape", editor);
+    expect(pressKey("a", editor)).toBe(false);
+    expect(activations).toBe(1);
+    expect(pressKey("a", editor, { repeat: true })).toBe(false);
+    expect(activations).toBe(1);
+    // Escape can dismiss an Agentation submenu while leaving feedback active.
+    // The open sequence must then leave it active rather than click its toggle.
+    const host = document.createElement("agentation-toolbar");
+    const shadow = host.attachShadow({ mode: "open" });
+    shadow.innerHTML = "<div data-agentation-toolbar></div>";
+    document.body.append(host);
+    pressKey("Escape", editor);
+    expect(pressKey("a", editor)).toBe(false);
+    expect(activations).toBe(1);
+    host.remove();
+    pressKey("Escape", editor);
+    pressKey("x", editor);
+    expect(pressKey("a", editor)).toBe(true);
+    expect(activations).toBe(1);
+    button.remove();
+    pressKey("Escape", editor);
+    expect(pressKey("a", editor)).toBe(true);
+  } finally {
+    void dispose();
+    controller.abort();
+    document.body.innerHTML = "";
+  }
+});
 
 interface ScrollFixture {
   readonly area: HTMLElement;
@@ -173,7 +216,7 @@ function installMenuTrigger(
 }
 
 afterEach(() => {
-  setWindowedThreadOpener(null);
+  setBbNavigation(null);
   document.body.innerHTML = "";
 });
 
@@ -1363,7 +1406,7 @@ describe("mountLinkHints", () => {
       '<div data-sidebar-windowed-nav="thr_2:proj_a thr_3:proj_a"></div>' +
       '<a data-sidebar-thread-id="thr_4" data-sidebar-thread-shortcut-target href="#">Four</a>';
     const opened: string[] = [];
-    setWindowedThreadOpener((id) => opened.push(id));
+    setBbNavigation({ openThread: (id) => opened.push(id), openCheatsheet: () => {} });
 
     window.history.pushState({}, "", "/threads/thr_1");
     expect(pressKey("]")).toBe(false);
@@ -1374,7 +1417,7 @@ describe("mountLinkHints", () => {
 
     // Without the SDK bridge, the key falls through instead of claiming a
     // navigation that cannot happen.
-    setWindowedThreadOpener(null);
+    setBbNavigation(null);
     window.history.pushState({}, "", "/threads/thr_1");
     expect(pressKey("]")).toBe(true);
     expect(opened).toEqual(["thr_2", "thr_2"]);

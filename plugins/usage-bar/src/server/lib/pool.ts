@@ -1,6 +1,5 @@
 import { z } from "zod";
-import type { ExtraUsage, ResetCredits } from "./extras.ts";
-import type { WebResetCredits } from "./claude-web.ts";
+import type { AccountExtras } from "./extras.ts";
 
 /** JavaScript Date's supported epoch range also keeps native countdowns representable. */
 export const timestampSchema = z.number().min(-8.64e15).max(8.64e15).nullable().catch(null);
@@ -26,10 +25,6 @@ const accountSummarySchema = z.object({
   enabled: z.boolean(),
   priority: z.number().int().catch(0),
   lastUsedAt: timestampSchema,
-  fiveHourUtilization: z.number().nullable(),
-  fiveHourResetAt: timestampSchema,
-  sevenDayUtilization: z.number().nullable(),
-  sevenDayResetAt: timestampSchema,
   familyWeekly: z.record(z.string(), quotaSchema.nullable()),
   limitWindows: z.array(
     quotaSchema.extend({
@@ -78,11 +73,6 @@ export interface MenuAccount {
   error: string | null;
   inFlight: number;
   windows: MenuWindow[];
-  /** Null until fetched, or when the account has none. */
-  resetCredits?: ResetCredits | null;
-  extraUsage?: ExtraUsage | null;
-  resetNotice?: string | null;
-  webResetCredits?: WebResetCredits | null;
 }
 
 export interface MenuProvider {
@@ -91,13 +81,16 @@ export interface MenuProvider {
   accounts: MenuAccount[];
 }
 
+/** A menu account joined with its observed extras: what the helper decodes. */
+export type SnapshotAccount = MenuAccount & AccountExtras;
+
 /**
  * Everything the native helper renders. Mirrored by `struct Snapshot` in
  * native/UsageBar.swift, which requires every non-optional field.
  * test/wire.test.ts decodes real snapshots with the helper.
  */
 export interface MenuSnapshot {
-  providers: MenuProvider[];
+  providers: (Omit<MenuProvider, "accounts"> & { accounts: SnapshotAccount[] })[];
   /** Why the last read failed, shown dimmed like CodexBar's stale state. */
   error: string | null;
 }
@@ -154,23 +147,18 @@ function codexWindows(account: AccountSummary): MenuWindow[] {
     );
 }
 
-/** Claude reports the shared 5h and 7d windows, then per-model weekly windows. */
+/**
+ * Claude reports the shared 7d window, then per-model weekly windows. Claude no longer
+ * enforces a session limit, so the pool's leftover 5h reading is not shown.
+ */
 function claudeWindows(account: AccountSummary): MenuWindow[] {
   const windows: MenuWindow[] = [];
-  if (account.fiveHourUtilization !== null) {
-    windows.push({
-      label: "Session",
-      usedPercent: percent(account.fiveHourUtilization),
-      resetAt: account.fiveHourResetAt,
-      windowMinutes: 300,
-      model: null,
-    });
-  }
-  if (account.sevenDayUtilization !== null) {
+  const weekly = account.limitWindows.find((window) => window.windowMinutes === WEEK_MINUTES);
+  if (weekly !== undefined && weekly.utilization !== null) {
     windows.push({
       label: "Weekly",
-      usedPercent: percent(account.sevenDayUtilization),
-      resetAt: account.sevenDayResetAt,
+      usedPercent: percent(weekly.utilization),
+      resetAt: weekly.resetAt,
       windowMinutes: WEEK_MINUTES,
       model: null,
     });

@@ -1,14 +1,30 @@
-import { useCallback, useEffect, useMemo, useRef, useState, type CSSProperties } from "react";
+import {
+  createMarkdownEditor,
+  markdownExtensions,
+  type MarkdownSession,
+} from "@bb-plugins/markdown-editor/engine";
+import "./editor.css";
+import {
+  useCallback,
+  useEffect,
+  useMemo,
+  useRef,
+  useState,
+  useSyncExternalStore,
+  type MouseEvent as ReactMouseEvent,
+  type CSSProperties,
+} from "react";
 import "@bb-plugins/markdown-prose/prose.css";
 import {
+  experimental_useAppPanel,
   definePluginApp,
-  experimental_copyToClipboard as copyToClipboard,
   experimental_FileLink as FileLink,
+  experimental_copyToClipboard,
+  experimental_useRpcMutation as useRpcMutation,
+  experimental_useRpcQuery as useRpcQuery,
   useBbNavigate,
   useComposer,
   useRpc,
-  useRealtime,
-  useRealtimeConnectionState,
   useSdk,
   type PluginFileOpenerProps,
   type PluginMessageDirectiveProps,
@@ -18,23 +34,24 @@ import {
 } from "@get-bb/plugin-sdk/app";
 import { DOMParser as ProseMirrorDOMParser, type Node as ProseMirrorNode } from "@tiptap/pm/model";
 import { createProposalDiff, proposalDiffKey } from "./proposal-diff.js";
-import { useDocumentSession, useSavedDocument, type DocumentIO } from "./document-session.js";
+import {
+  contentOf,
+  documentSession,
+  useDocumentSession,
+  type DocumentSession,
+  type DocumentSnapshot,
+  type DocumentState,
+} from "./document-session.js";
+import type { Proposal } from "./proposals.js";
 import { Icon } from "@/components/ui/icon";
 import { Tooltip, TooltipContent, TooltipProvider, TooltipTrigger } from "@/components/ui/tooltip";
-import type { docsRpcContract } from "./server.js";
-import { isRecord, parseMarkdownDocument } from "./markdown-document.js";
-import { Editor, Extension, InputRule, Node, mergeAttributes } from "@tiptap/core";
-import StarterKit from "@tiptap/starter-kit";
-import Link from "@tiptap/extension-link";
-import Image from "@tiptap/extension-image";
-import TaskList from "@tiptap/extension-task-list";
-import TaskItem from "@tiptap/extension-task-item";
-import Placeholder from "@tiptap/extension-placeholder";
-import Table from "@tiptap/extension-table";
-import TableCell from "@tiptap/extension-table-cell";
-import TableHeader from "@tiptap/extension-table-header";
-import TableRow from "@tiptap/extension-table-row";
-import { Markdown } from "tiptap-markdown";
+import { docsRpcContract, errorMessage } from "./contract.js";
+import {
+  documentHeading,
+  isRecord,
+  parseMarkdownDocument,
+} from "@bb-plugins/markdown-editor/markdown-document";
+import { Editor, Node, mergeAttributes } from "@tiptap/core";
 import { preparePresortedFileTreeInput } from "@pierre/trees";
 import { FileTree as PierreFileTree, useFileTree } from "@pierre/trees/react";
 import { toast } from "sonner";
@@ -110,10 +127,6 @@ interface PreviewLease {
   expiresAtMs: number;
 }
 
-function errorMessage(error: unknown): string {
-  return error instanceof Error ? error.message : String(error);
-}
-
 function encodePath(value: string): string {
   return value.split("/").map(encodeURIComponent).join("/");
 }
@@ -177,9 +190,13 @@ function storedMarkdown(content: string, baseUrl: string, notePath: string): str
   );
 }
 
-interface HtmlEmbedOptions {
+interface PreviewContext {
   baseUrl: string;
   notePath: string;
+}
+
+interface HtmlEmbedOptions {
+  preview: PreviewContext;
 }
 
 const HtmlEmbed = Node.create<HtmlEmbedOptions>({
@@ -188,7 +205,7 @@ const HtmlEmbed = Node.create<HtmlEmbedOptions>({
   atom: true,
   isolating: true,
   addOptions() {
-    return { baseUrl: "", notePath: "" };
+    return { preview: { baseUrl: "", notePath: "" } };
   },
   addAttributes() {
     return {
@@ -226,7 +243,11 @@ const HtmlEmbed = Node.create<HtmlEmbedOptions>({
       iframe.title = `Embedded HTML: ${String(node.attrs.src)}`;
       iframe.setAttribute("sandbox", "allow-scripts");
       iframe.style.height = `${Math.min(1200, Math.max(120, Number(node.attrs.height) || 360))}px`;
-      iframe.src = previewUrl(this.options.baseUrl, this.options.notePath, String(node.attrs.src));
+      iframe.src = previewUrl(
+        this.options.preview.baseUrl,
+        this.options.preview.notePath,
+        String(node.attrs.src),
+      );
       dom.append(header, iframe);
       return { dom };
     };
@@ -249,63 +270,6 @@ const HtmlEmbed = Node.create<HtmlEmbedOptions>({
   },
 });
 
-const MarkdownTaskInput = Extension.create({
-  name: "markdownTaskInput",
-  priority: 200,
-  addInputRules() {
-    return [
-      new InputRule({
-        find: /^\s*\[([ xX]?)\]\s$/,
-        handler: ({ range, match, chain }) => {
-          const commands = chain().deleteRange(range).toggleTaskList();
-          if (/[xX]/.test(match[1] ?? "")) commands.updateAttributes("taskItem", { checked: true });
-          commands.run();
-        },
-      }),
-    ];
-  },
-});
-
-const STYLE_MARKER = "data-bb-simple-notes-styles";
-const EDITOR_CSS = `
-/* Editing mechanics stay here. Markdown presentation follows BB's agent stream. */
-.bb-simple-notes-editor { container-type: inline-size; }
-.bb-simple-notes-editor .tiptap { outline: none; width: 100%; max-width: 700px; box-sizing: border-box; margin: 0 auto; padding: 48px clamp(24px, 4vw, 56px) 40vh; caret-color: var(--foreground); }
-.bb-simple-notes-editor[data-inline="true"] .tiptap { padding: 1.25rem 1.5rem; max-width: none; min-height: 8rem; }
-.bb-simple-notes-editor .tiptap a:focus-visible { outline: 2px solid var(--ring); outline-offset: 2px; border-radius: 0.125em; }
-.bb-simple-notes-editor .tiptap pre:has(> code:is(.language-diagram, .language-patch)) { line-height: 1.3; }
-.bb-simple-notes-editor .tiptap .tableWrapper { overflow-x: auto; }
-.bb-simple-notes-editor .tiptap :is(th, td) { position: relative; min-width: 6rem; }
-.bb-simple-notes-editor .tiptap .selectedCell::after { position: absolute; inset: 0; z-index: 2; pointer-events: none; content: ""; background: color-mix(in oklab, var(--primary) 14%, transparent); }
-.bb-simple-notes-editor .tiptap .column-resize-handle { position: absolute; top: 0; right: -2px; bottom: -1px; width: 4px; z-index: 3; pointer-events: none; background: var(--primary); }
-.bb-simple-notes-editor .tiptap.resize-cursor { cursor: col-resize; }
-.bb-simple-notes-editor .tiptap ul[data-type="taskList"] { list-style: none; }
-.bb-simple-notes-editor .tiptap ul[data-type="taskList"] li { display: flex; align-items: flex-start; gap: 0.5em; }
-.bb-simple-notes-editor .tiptap ul[data-type="taskList"] li > label { flex: 0 0 auto; display: inline-flex; align-items: center; height: 1.625em; user-select: none; }
-.bb-simple-notes-editor .tiptap ul[data-type="taskList"] li > div { flex: 1 1 auto; min-width: 0; }
-.bb-simple-notes-editor .tiptap ul[data-type="taskList"] li > div > p { margin: 0; }
-.bb-simple-notes-editor .tiptap ul[data-type="taskList"] input[type="checkbox"] { display: block; width: 14px; height: 14px; accent-color: var(--primary); cursor: pointer; margin: 0; }
-.bb-simple-notes-editor .tiptap p.is-editor-empty:first-child::before { content: attr(data-placeholder); float: left; height: 0; pointer-events: none; color: var(--muted-foreground); }
-.bb-simple-notes-editor .tiptap ::selection { background: var(--muted); }
-.simple-html-embed { margin:1.75rem 0; overflow:hidden; border:1px solid var(--border); border-radius:4px; background:var(--surface-recessed, var(--secondary)); }
-.simple-html-embed-header { border-bottom:1px solid var(--border); background:var(--secondary); padding:.45rem .7rem; color:var(--muted-foreground); font:11px var(--font-mono,monospace); }
-.simple-html-embed iframe { display:block; width:100%; border:0; background:white; }
-.bb-docs-panel .tiptap { max-width: none; padding: 1rem 0 3rem; }
-@media (max-width: 47.999rem) { .bb-simple-notes-editor .tiptap { padding-inline: 1.25rem; } }
-`;
-
-function ensureEditorStyles(): void {
-  const existing = document.head.querySelector<HTMLStyleElement>(`[${STYLE_MARKER}]`);
-  if (existing) {
-    existing.textContent = EDITOR_CSS;
-    return;
-  }
-  const style = document.createElement("style");
-  style.setAttribute(STYLE_MARKER, "");
-  style.textContent = EDITOR_CSS;
-  document.head.append(style);
-}
-
 function fileToBase64(file: File): Promise<string> {
   return new Promise((resolve, reject) => {
     const reader = new FileReader();
@@ -319,40 +283,45 @@ function fileToBase64(file: File): Promise<string> {
 }
 
 function TiptapEditor(props: {
-  initialValue: string;
   previewBaseUrl: string;
   notePath: string;
   onUpload(file: File): Promise<{ markdownPath: string }>;
-  onFirstRender(markdown: string): void;
   onMarkdownChange(markdown: string): void;
-  value?: string;
+  value: string;
   baseMarkdown?: string | null;
   inline?: boolean;
   disabled?: boolean;
-  onFocusChange?(focused: boolean): void;
+  active?: boolean;
 }) {
   const {
-    initialValue,
     previewBaseUrl,
     notePath,
     value,
     baseMarkdown = null,
     inline = false,
     disabled = false,
+    active = true,
   } = props;
   const rootRef = useRef<HTMLDivElement>(null);
   const editorRef = useRef<Editor | null>(null);
   const baselineRef = useRef<ProseMirrorNode | null>(null);
-  const sourceRef = useRef(initialValue);
+  const sourceRef = useRef(value);
+  const sessionRef = useRef<MarkdownSession | null>(null);
+  const previewRef = useRef<PreviewContext>({
+    baseUrl: previewBaseUrl,
+    notePath,
+  });
   const latest = useRef(props);
   latest.current = props;
   const serializeRef = useRef<() => string>(() => "");
+  const display = (source: string) =>
+    displayMarkdown(source, previewRef.current.baseUrl, previewRef.current.notePath);
   const setBase = (editor: Editor) => {
     if (latest.current.baseMarkdown == null) baselineRef.current = null;
     else {
       const body = parseMarkdownDocument(latest.current.baseMarkdown).body;
       const root = new window.DOMParser().parseFromString(
-        editor.storage.markdown.parser.parse(displayMarkdown(body, previewBaseUrl, notePath)),
+        editor.storage.markdown.parser.parse(display(body)),
         "text/html",
       ).body;
       baselineRef.current = ProseMirrorDOMParser.fromSchema(editor.schema).parse(root);
@@ -361,10 +330,8 @@ function TiptapEditor(props: {
   };
 
   useEffect(() => {
-    ensureEditorStyles();
     if (!rootRef.current) return;
-    sourceRef.current = latest.current.value ?? initialValue;
-    const markdownDocument = parseMarkdownDocument(sourceRef.current);
+    sourceRef.current = latest.current.value;
     let editor: Editor;
     const upload = async (file: File) => {
       if (!file.type.startsWith("image/")) return false;
@@ -373,40 +340,29 @@ function TiptapEditor(props: {
         .chain()
         .focus()
         .setImage({
-          src: previewUrl(previewBaseUrl, notePath, result.markdownPath),
+          src: previewUrl(
+            previewRef.current.baseUrl,
+            previewRef.current.notePath,
+            result.markdownPath,
+          ),
           alt: file.name,
         })
         .run();
       return true;
     };
-    editor = new Editor({
+    const created = createMarkdownEditor({
+      value: sourceRef.current,
+      transformIn: display,
+      transformOut: (source) =>
+        storedMarkdown(source, previewRef.current.baseUrl, previewRef.current.notePath),
       element: rootRef.current,
       extensions: [
-        StarterKit,
+        ...markdownExtensions(),
         createProposalDiff({ getBaseDocument: () => baselineRef.current }),
-        Link.configure({ openOnClick: false, autolink: true }),
-        Image.configure({ allowBase64: false }),
-        TaskList,
-        TaskItem.configure({ nested: true }),
-        Table.configure({ resizable: true, lastColumnResizable: false }),
-        TableRow,
-        TableHeader,
-        TableCell,
-        MarkdownTaskInput,
-        HtmlEmbed.configure({ baseUrl: previewBaseUrl, notePath }),
-        Placeholder.configure({ placeholder: "Start writing…" }),
-        Markdown.configure({
-          html: true,
-          tightLists: true,
-          bulletListMarker: "-",
-          linkify: true,
-        }),
+        HtmlEmbed.configure({ preview: previewRef.current }),
       ],
-      content: displayMarkdown(markdownDocument.body, previewBaseUrl, notePath),
-      autofocus: inline ? false : "end",
-      editable: !disabled,
-      onFocus: () => latest.current.onFocusChange?.(true),
-      onBlur: () => latest.current.onFocusChange?.(false),
+      content: "",
+      editable: !latest.current.disabled,
       editorProps: {
         attributes: {
           class: "bb-markdown-prose",
@@ -438,46 +394,33 @@ function TiptapEditor(props: {
         },
       },
     });
+    editor = created.editor;
     editorRef.current = editor;
+    sessionRef.current = created.session;
     setBase(editor);
-    const getMarkdown = () => {
-      const current = parseMarkdownDocument(sourceRef.current);
-      const leadingBreaks = current.frontmatter
-        ? (/^(?:\r?\n)*/.exec(current.body)?.[0] ?? "")
-        : "";
-      return (
-        current.frontmatter +
-        leadingBreaks +
-        storedMarkdown(editor.storage.markdown.getMarkdown(), previewBaseUrl, notePath)
-      );
-    };
+    const getMarkdown = () => created.session.getMarkdown();
     serializeRef.current = getMarkdown;
-    latest.current.onFirstRender(getMarkdown());
     editor.on("update", () => latest.current.onMarkdownChange(getMarkdown()));
     return () => {
       editor.destroy();
       editorRef.current = null;
     };
     // oxlint-disable-next-line react/exhaustive-deps
-  }, [initialValue, notePath, previewBaseUrl, inline]);
+  }, [inline]);
 
   useEffect(() => {
     const editor = editorRef.current;
-    if (!editor || value === undefined) return;
-    if (value !== sourceRef.current && value !== serializeRef.current()) {
-      const { from, to } = editor.state.selection;
-      const focused = editor.isFocused;
-      editor.commands.setContent(
-        displayMarkdown(parseMarkdownDocument(value).body, previewBaseUrl, notePath),
-        false,
-      );
-      if (focused)
-        editor.commands.setTextSelection({
-          from: Math.min(from, editor.state.doc.content.size),
-          to: Math.min(to, editor.state.doc.content.size),
-        });
+    const preview = previewRef.current;
+    const previewChanged =
+      preview.baseUrl !== previewBaseUrl || dirname(preview.notePath) !== dirname(notePath);
+    preview.baseUrl = previewBaseUrl;
+    preview.notePath = notePath;
+    if (!editor) return;
+    if (previewChanged || (value !== sourceRef.current && value !== serializeRef.current())) {
+      sessionRef.current?.load(value, previewChanged);
     }
     sourceRef.current = value;
+    // oxlint-disable-next-line react/exhaustive-deps
   }, [value, notePath, previewBaseUrl]);
   useEffect(() => {
     if (editorRef.current) setBase(editorRef.current);
@@ -486,168 +429,249 @@ function TiptapEditor(props: {
   useEffect(() => {
     editorRef.current?.setEditable(!disabled, false);
   }, [disabled]);
+  useEffect(() => {
+    if (active && !inline) editorRef.current?.commands.focus("end");
+  }, [active, inline]);
+
+  const focusFromWhitespace = (event: ReactMouseEvent<HTMLDivElement>) => {
+    const editor = editorRef.current;
+    if (!editor || event.button !== 0 || !editor.isEditable) return;
+    const content = editor.view.dom;
+    if (event.target instanceof window.Node && content.contains(event.target)) return;
+    event.preventDefault();
+    const rect = content.getBoundingClientRect();
+    if (event.clientY >= rect.bottom) {
+      editor.commands.focus("end");
+      return;
+    }
+    const position = editor.view.posAtCoords({
+      left: Math.min(Math.max(event.clientX, rect.left + 1), rect.right - 1),
+      top: Math.min(Math.max(event.clientY, rect.top + 1), rect.bottom - 1),
+    });
+    if (position) editor.chain().focus().setTextSelection(position.pos).run();
+    else editor.commands.focus("end");
+  };
 
   return (
     <div
       ref={rootRef}
       data-inline={inline}
       className="bb-simple-notes-editor min-h-0 flex-1 overflow-y-auto text-sm"
+      role="presentation"
+      onMouseDown={focusFromWhitespace}
     />
   );
 }
 
-type DocsRpcClient = ReturnType<typeof useRpc<typeof docsRpcContract>>;
-
-interface NotebookStore {
-  consumers: Set<symbol>;
-  data: NotesData | null;
-  error: string | null;
-  inFlight: Promise<void> | null;
-  listeners: Set<() => void>;
-  owner: symbol | null;
-  pendingRefreshRpc: DocsRpcClient | null;
-  requestId: number;
-  /** Nobody listened for a while: a change then went unheard. */
-  unheard: boolean;
-  vaultId: string | null;
-}
-
-/** Notebook listings by vault id. A store outlives its last consumer, so a
- *  remounted panel renders its vaults at once and revalidates. */
-const notebookStores = new Map<string | null, NotebookStore>();
-
-/** Forget every cached listing, for tests that need a cold start. */
-export function clearNotebookStores(): void {
-  for (const store of notebookStores.values()) store.requestId += 1;
-  notebookStores.clear();
-}
-
-function getNotebookStore(vaultId: string | null): NotebookStore {
-  const existing = notebookStores.get(vaultId);
-  if (existing) return existing;
-  const store: NotebookStore = {
-    consumers: new Set(),
-    data: null,
-    error: null,
-    inFlight: null,
-    listeners: new Set(),
-    owner: null,
-    pendingRefreshRpc: null,
-    requestId: 0,
-    unheard: false,
-    vaultId,
+const defaultVault = (() => {
+  let id: string | null = null;
+  const listeners = new Set<() => void>();
+  return {
+    get: () => id,
+    set(next: string) {
+      if (id === next) return;
+      id = next;
+      for (const listener of listeners) listener();
+    },
+    subscribe(listener: () => void) {
+      listeners.add(listener);
+      return () => {
+        listeners.delete(listener);
+      };
+    },
   };
-  notebookStores.set(vaultId, store);
-  return store;
-}
-
-function notifyNotebookStore(store: NotebookStore): void {
-  for (const listener of store.listeners) listener();
-}
-
-function refreshNotebookStore(
-  store: NotebookStore,
-  rpc: DocsRpcClient,
-  { queueIfInFlight = true }: { queueIfInFlight?: boolean } = {},
-): Promise<void> {
-  // A store nobody shows waits for its next mount, which revalidates it.
-  if (notebookStores.get(store.vaultId) !== store || store.consumers.size === 0)
-    return Promise.resolve();
-  if (store.inFlight) {
-    if (queueIfInFlight) store.pendingRefreshRpc = rpc;
-    return store.inFlight;
-  }
-  if (store.error !== null) {
-    store.error = null;
-    notifyNotebookStore(store);
-  }
-  const requestId = ++store.requestId;
-  const request = rpc
-    .call("listNotes", store.vaultId ? { vaultId: store.vaultId } : {})
-    .then((value) => {
-      if (requestId !== store.requestId || notebookStores.get(store.vaultId) !== store) return;
-      store.data = value;
-      store.error = null;
-      notifyNotebookStore(store);
-    })
-    .catch((error: unknown) => {
-      if (requestId !== store.requestId || notebookStores.get(store.vaultId) !== store) return;
-      const message = errorMessage(error);
-      if (store.data === null) store.error = message;
-      else store.data = { ...store.data, error: message };
-      notifyNotebookStore(store);
-    })
-    .finally(() => {
-      if (store.inFlight !== request) return;
-      store.inFlight = null;
-      const pendingRefreshRpc = store.pendingRefreshRpc;
-      store.pendingRefreshRpc = null;
-      if (
-        pendingRefreshRpc !== null &&
-        store.consumers.size > 0 &&
-        notebookStores.get(store.vaultId) === store
-      ) {
-        void refreshNotebookStore(store, pendingRefreshRpc, {
-          queueIfInFlight: false,
-        });
-      }
-    });
-  store.inFlight = request;
-  return request;
-}
+})();
 
 function useNotebook(vaultId: string | null) {
-  const rpc = useRpc<typeof docsRpcContract>();
-  const rpcRef = useRef(rpc);
-  rpcRef.current = rpc;
-  const store = useMemo(() => getNotebookStore(vaultId), [vaultId]);
-  const consumerRef = useRef(Symbol("docs-notebook-consumer"));
-  const [, rerender] = useState(0);
-  const refresh = useCallback(() => {
-    void refreshNotebookStore(store, rpcRef.current);
-  }, [store]);
-
-  useEffect(() => {
-    const consumer = consumerRef.current;
-    const listener = () => rerender((version) => version + 1);
-    const first = store.consumers.size === 0;
-    store.consumers.add(consumer);
-    store.listeners.add(listener);
-    store.owner ??= consumer;
-    // A store outlives its consumers, so a remounted panel renders the last
-    // listing at once. Nothing listened while it had none: revalidate. A read
-    // still in flight from before may predate a change nobody heard, so one
-    // more follows it. Panels mounting together, and Strict Mode's replay,
-    // share one read.
-    if (store.data === null || first) {
-      void refreshNotebookStore(store, rpcRef.current, {
-        queueIfInFlight: first && store.unheard,
-      });
-    }
-    store.unheard = false;
-    return () => {
-      store.consumers.delete(consumer);
-      store.listeners.delete(listener);
-      if (store.owner === consumer) store.owner = store.consumers.values().next().value ?? null;
-      if (store.consumers.size > 0) return;
-      store.pendingRefreshRpc = null;
-      // Strict Mode remounts within the same task; a real unmount does not.
-      queueMicrotask(() => {
-        if (store.consumers.size === 0) store.unheard = true;
-      });
-    };
-  }, [store]);
-
-  useRealtime(
-    "vault-changed",
-    useCallback(() => {
-      if (store.owner === consumerRef.current) refresh();
-    }, [refresh, store]),
+  const defaultVaultId = useSyncExternalStore(
+    defaultVault.subscribe,
+    defaultVault.get,
+    defaultVault.get,
   );
-
+  const usesDefault = vaultId === null || vaultId === defaultVaultId;
+  const query = useRpcQuery({
+    contract: docsRpcContract,
+    method: "listNotes",
+    input: usesDefault ? {} : { vaultId },
+  });
+  const loadedVaultId = query.data?.vault.id ?? null;
+  useEffect(() => {
+    if (usesDefault && loadedVaultId !== null) defaultVault.set(loadedVaultId);
+  }, [usesDefault, loadedVaultId]);
   const data =
-    store.data && (vaultId === null || store.data.vault.id === vaultId) ? store.data : null;
-  return { data, error: store.error, refresh };
+    query.data && (vaultId === null || query.data.vault.id === vaultId) ? query.data : null;
+  return {
+    data,
+    error: query.error?.message ?? null,
+    refresh: () => void query.refetch(),
+  };
+}
+
+function toSnapshot(document: {
+  path: string;
+  content: string;
+  sha256: string;
+  proposal: Proposal | null;
+  preview: PreviewLease;
+}): DocumentSnapshot {
+  return {
+    content: document.content,
+    sha256: document.sha256,
+    proposal: document.proposal,
+    previewBaseUrl: document.preview.baseUrl,
+    previewPath: document.path,
+  };
+}
+
+function vaultDocumentSession(vaultId: string, path: string, showsProposals: boolean) {
+  return documentSession(
+    (current) => JSON.stringify([showsProposals ? "card" : "page", vaultId, current]),
+    path,
+    { showsProposals, delay: showsProposals ? 500 : 700 },
+  );
+}
+
+function useVaultDocument(
+  vaultId: string,
+  path: string,
+  { showsProposals, vaultError = null }: { showsProposals: boolean; vaultError?: string | null },
+) {
+  const session = vaultDocumentSession(vaultId, path, showsProposals);
+  const currentPath = useSyncExternalStore(
+    session.subscribe,
+    () => session.getSnapshot().path,
+    () => session.getSnapshot().path,
+  );
+  const query = useRpcQuery({
+    contract: docsRpcContract,
+    method: "readDocument",
+    input: { vaultId, path: currentPath },
+  });
+  const save = useRpcMutation({
+    contract: docsRpcContract,
+    method: "saveDocument",
+  });
+  const update = useRpcMutation({
+    contract: docsRpcContract,
+    method: "updateProposal",
+  });
+  const resolve = useRpcMutation({
+    contract: docsRpcContract,
+    method: "resolveProposal",
+  });
+  const snapshot = useMemo(() => (query.data ? toSnapshot(query.data) : undefined), [query.data]);
+  const state = useDocumentSession(session, {
+    snapshot,
+    error: query.error?.message ?? vaultError,
+    writer: {
+      renamesToTitle: !showsProposals,
+      save: (target, content, expectedSha256, renameToTitle) =>
+        save.mutate({
+          vaultId,
+          path: target,
+          content,
+          expectedSha256,
+          renameToTitle,
+        }),
+      updateProposal: (target, content, expectedVersion) =>
+        update.mutate({ vaultId, path: target, content, expectedVersion }),
+      resolveProposal: (target, action, expectedVersion) =>
+        resolve.mutate({ vaultId, path: target, action, expectedVersion }),
+      refetch: query.refetch,
+    },
+  });
+  return { state, session };
+}
+
+function DocumentNotices({
+  state,
+  session,
+  onSaveCopy,
+}: {
+  state: DocumentState;
+  session: DocumentSession;
+  onSaveCopy?(draft: string): void;
+}) {
+  if (state.phase === "loading") return null;
+  if (state.phase === "loaded" && state.mode === "editing" && state.conflict)
+    return (
+      <div
+        className="flex flex-wrap items-center gap-2 border-b border-border bg-muted px-4 py-2 text-xs"
+        role="alert"
+      >
+        <span className="min-w-0 flex-1">
+          This document changed elsewhere while you were editing.
+        </span>
+        <Button size="sm" variant="ghost" onClick={() => void session.keepMine()}>
+          Keep mine
+        </Button>
+        <Button size="sm" variant="ghost" onClick={() => session.useTheirs()}>
+          Use theirs
+        </Button>
+      </div>
+    );
+  const failure =
+    state.phase === "loaded" ? state.error : state.reason === "error" ? state.message : null;
+  if (failure !== null)
+    return (
+      <div
+        className="flex items-center gap-2 border-b border-border px-4 py-2 text-xs text-destructive"
+        role="alert"
+      >
+        <span className="min-w-0 flex-1">{failure}</span>
+        <Button size="sm" variant="ghost" onClick={() => void session.retry()}>
+          Retry
+        </Button>
+      </div>
+    );
+  if (state.phase === "loaded") return null;
+  const last = state.last;
+  return (
+    <div
+      className="flex flex-wrap items-center gap-2 border-b border-border bg-muted px-4 py-2 text-xs"
+      role="alert"
+    >
+      <span className="min-w-0 flex-1">
+        {state.reason === "unknown-vault"
+          ? state.message
+          : last
+            ? "This document was moved or deleted elsewhere."
+            : "This document was moved or deleted."}
+      </span>
+      {onSaveCopy && last && state.reason === "missing" ? (
+        <Button size="sm" variant="ghost" onClick={() => onSaveCopy(last.draft)}>
+          Save a copy
+        </Button>
+      ) : null}
+    </div>
+  );
+}
+
+function useSaveCopy(vaultId: string, path: string) {
+  const createNote = useRpcMutation({
+    contract: docsRpcContract,
+    method: "createNote",
+  });
+  return async (draft: string) => {
+    const name =
+      path
+        .split("/")
+        .at(-1)
+        ?.replace(/\.(md|markdown)$/i, "") ?? "Copy";
+    try {
+      const created = await createNote.mutate({
+        vaultId,
+        parent: dirname(path),
+        name: `${name} copy`,
+        content: draft,
+      });
+      toast.success(`Saved a copy as ${created.path}`);
+      return created.path;
+    } catch (error) {
+      toast.error(`Could not save a copy: ${errorMessage(error)}`);
+      return null;
+    }
+  };
 }
 
 function DocumentSkeleton() {
@@ -752,11 +776,29 @@ function DocumentAction({
   );
 }
 
-function InlineDocument({ document, openInTab }: { document: DocumentRef; openInTab?(): void }) {
-  const { state, session } = useDocumentSession(document.vaultId, document.path);
+function InlineDocument({
+  document,
+  openInTab,
+  panel = false,
+}: {
+  document: DocumentRef;
+  openInTab?(title: string): void;
+  panel?: boolean;
+}) {
+  const { state, session } = useVaultDocument(document.vaultId, document.path, {
+    showsProposals: true,
+  });
+  const saveCopy = useSaveCopy(document.vaultId, state.path);
+  const content = contentOf(state);
+  const hasContent = content !== null;
+  const doc = state.phase === "loaded" ? state : null;
+  const busy = doc !== null && doc.mode !== "editing";
+  const saving = doc?.mode === "editing" && doc.saving;
+  const dirty = doc !== null && doc.dirty;
+  const title = (content ? documentHeading(content.draft) : null) ?? document.title;
   const rpc = useRpc<typeof docsRpcContract>();
   const composer = useComposer();
-  const [editing, setEditing] = useState(false);
+  const navigate = useBbNavigate();
   const [asking, setAsking] = useState(false);
   const [askError, setAskError] = useState<string | null>(null);
   const contentRef = useRef<HTMLDivElement>(null);
@@ -769,17 +811,22 @@ function InlineDocument({ document, openInTab }: { document: DocumentRef; openIn
     const observer = new ResizeObserver(measure);
     observer.observe(content);
     return () => observer.disconnect();
-  }, [state.loaded, openInTab]);
-  const pending = state.proposal?.status === "pending" ? state.proposal : null;
-  const stale = pending !== null && pending.baseSha256 !== state.sha256;
+  }, [hasContent, openInTab]);
+  const proposal = doc === null ? null : doc.base.proposal;
+  const sha256 = doc === null ? null : doc.base.sha256;
+  const pending = proposal?.status === "pending" ? proposal : null;
+  const stale = pending !== null && pending.baseSha256 !== sha256;
   const undo =
-    state.proposal &&
-    ((state.proposal.status === "accepted" && state.proposal.resolvedSha256 === state.sha256) ||
-      (state.proposal.status === "rejected" && state.proposal.baseSha256 === state.sha256));
-  const redo = state.proposal?.status === "undone" && state.proposal.baseSha256 === state.sha256;
-  const copy = async () => {
-    if (await copyToClipboard({ text: state.draft })) toast.success("Document copied");
-    else toast.error("Could not copy the document");
+    proposal &&
+    ((proposal.status === "accepted" && proposal.resolvedSha256 === sha256) ||
+      (proposal.status === "rejected" && proposal.baseSha256 === sha256));
+  const redo = proposal?.status === "undone" && proposal.baseSha256 === sha256;
+  const copy = async (text: string) => {
+    if (await experimental_copyToClipboard({ text })) {
+      toast.success("Document copied");
+    } else {
+      toast.error("Could not copy the document");
+    }
   };
   const ask = async () => {
     setAsking(true);
@@ -789,7 +836,11 @@ function InlineDocument({ document, openInTab }: { document: DocumentRef; openIn
       composer.insert(
         [
           "Update ",
-          { provider: "note", id: `${document.vaultId}:${document.path}`, label: document.title },
+          {
+            provider: "note",
+            id: `${document.vaultId}:${document.path}`,
+            label: title,
+          },
           " ",
         ],
         { at: "end", block: true },
@@ -802,19 +853,23 @@ function InlineDocument({ document, openInTab }: { document: DocumentRef; openIn
     }
   };
   const baseMetadata = pending ? parseMarkdownDocument(pending.baseContent).frontmatter : "";
-  const candidateMetadata = pending ? parseMarkdownDocument(state.draft).frontmatter : "";
+  const candidateMetadata = pending && doc ? parseMarkdownDocument(doc.draft).frontmatter : "";
   return (
     <TooltipProvider delayDuration={200}>
       <section
-        aria-label={document.title}
-        className="my-2 min-w-0 overflow-hidden rounded-lg border border-border bg-background"
+        aria-label={title}
+        className={
+          panel
+            ? "flex h-full min-h-0 min-w-0 flex-col overflow-hidden"
+            : "my-2 min-w-0 overflow-hidden rounded-lg border border-border bg-background"
+        }
       >
-        <header className="flex items-center gap-2 border-b border-border px-3 py-1.5 text-xs text-muted-foreground">
+        <header className="flex shrink-0 items-center gap-2 border-b border-border px-3 py-1.5 text-xs text-muted-foreground">
           <div className="flex min-w-0 flex-1 items-center gap-2">
             <span className="shrink-0 font-semibold">Docs</span>
-            <span className="truncate opacity-70">{document.title}</span>
+            <span className="truncate opacity-70">{title}</span>
           </div>
-          {(state.busy || state.saving || asking) && (
+          {(busy || saving || asking) && (
             <output className="inline-flex size-5 shrink-0 items-center justify-center">
               <Icon name="Loading" className="size-3 animate-spin" />
               <span className="sr-only">Updating document…</span>
@@ -830,65 +885,76 @@ function InlineDocument({ document, openInTab }: { document: DocumentRef; openIn
                 <DocumentAction
                   label="Accept"
                   icon="Check"
-                  disabled={state.busy || state.saving || stale}
+                  disabled={busy || saving || stale}
                   onClick={() => void session.resolve("accept")}
                 />
                 <DocumentAction
                   label="Reject"
                   icon="X"
-                  disabled={state.busy}
+                  disabled={busy}
                   onClick={() => void session.resolve("reject")}
                 />
               </>
             )}
-            {undo && !state.dirty && (
+            {undo && !dirty && (
               <DocumentAction
                 label="Undo"
                 icon="ArrowTurnBackward"
-                disabled={state.busy}
+                disabled={busy}
                 onClick={() => void session.resolve("undo")}
               />
             )}
-            {redo && !state.dirty && (
+            {redo && !dirty && (
               <DocumentAction
                 label="Redo"
                 icon="ArrowTurnForward"
-                disabled={state.busy}
+                disabled={busy}
                 onClick={() => void session.resolve("redo")}
               />
             )}
             <DocumentAction
               label="Ask for changes"
               icon="MessageSquare"
-              disabled={!state.loaded || state.busy || asking}
+              disabled={content === null || busy || asking}
               onClick={() => void ask()}
             />
             <DocumentAction
               label="Copy"
               icon="Copy"
-              disabled={!state.loaded}
-              onClick={() => void copy()}
+              disabled={content === null}
+              onClick={() => content && void copy(content.draft)}
             />
+            {panel && (
+              <DocumentAction
+                label="Open in Docs"
+                icon="ExternalLink"
+                onClick={() =>
+                  navigate.toPluginPanel("docs", {
+                    subPath: `${document.vaultId}/${document.path}`,
+                  })
+                }
+              />
+            )}
             {openInTab && (
               <>
                 <span className="mx-1 h-4 border-l border-border" />
-                <DocumentAction label="Open in tab" icon="ExternalLink" onClick={openInTab} />
+                <DocumentAction
+                  label="Open in tab"
+                  icon="ExternalLink"
+                  onClick={() => openInTab(title)}
+                />
               </>
             )}
           </div>
         </header>
-        {(state.error || askError) && (
+        <DocumentNotices
+          state={state}
+          session={session}
+          onSaveCopy={(draft) => void saveCopy(draft)}
+        />
+        {askError && (
           <div className="flex items-center gap-2 px-4 py-2 text-xs text-destructive" role="alert">
-            <span>{state.error || askError}</span>
-            <Button
-              size="sm"
-              variant="ghost"
-              onClick={() =>
-                void (state.dirty ? session.flush() : session.refresh()).catch(() => undefined)
-              }
-            >
-              Retry
-            </Button>
+            <span>{askError}</span>
           </div>
         )}
         {stale && (
@@ -897,17 +963,18 @@ function InlineDocument({ document, openInTab }: { document: DocumentRef; openIn
           </p>
         )}
         <div
-          className="relative"
+          className={panel ? "relative min-h-0 flex-1 overflow-y-auto" : "relative"}
           style={openInTab ? { maxHeight: 400, overflow: "clip" } : undefined}
         >
-          {!state.loaded ? (
-            <DocumentSkeleton />
+          {content === null ? (
+            state.phase === "loading" ? (
+              <DocumentSkeleton />
+            ) : null
           ) : (
             <>
               <div
                 ref={contentRef}
-                data-editing={editing && !truncated}
-                className="min-w-0 data-[editing=true]:bg-muted/10 data-[editing=true]:ring-1 data-[editing=true]:ring-inset data-[editing=true]:ring-ring/50"
+                className={panel ? "flex min-h-full min-w-0 flex-col" : "min-w-0"}
               >
                 {pending && baseMetadata !== candidateMetadata && (
                   <div className="px-6 pt-4 text-xs">
@@ -925,20 +992,17 @@ function InlineDocument({ document, openInTab }: { document: DocumentRef; openIn
                   </div>
                 )}
                 <TiptapEditor
-                  initialValue=""
-                  value={state.draft}
+                  value={content.draft}
                   baseMarkdown={pending?.baseContent ?? null}
                   inline
-                  disabled={state.busy || truncated}
-                  previewBaseUrl={state.previewBaseUrl}
-                  notePath={document.path}
-                  onFocusChange={setEditing}
-                  onFirstRender={() => undefined}
+                  disabled={state.phase !== "loaded" || state.mode !== "editing" || truncated}
+                  previewBaseUrl={content.base.previewBaseUrl}
+                  notePath={state.path}
                   onMarkdownChange={session.edit}
                   onUpload={async (file) => {
                     const result = await rpc.call("uploadAttachment", {
                       vaultId: document.vaultId,
-                      notePath: document.path,
+                      notePath: state.path,
                       name: file.name,
                       content: await fileToBase64(file),
                     });
@@ -949,9 +1013,9 @@ function InlineDocument({ document, openInTab }: { document: DocumentRef; openIn
               {truncated && openInTab && (
                 <button
                   type="button"
-                  aria-label={`Open ${document.title} in tab`}
+                  aria-label={`Open ${title} in tab`}
                   className="absolute inset-0 cursor-pointer focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-inset focus-visible:ring-ring"
-                  onClick={openInTab}
+                  onClick={() => openInTab(title)}
                 >
                   <span className="pointer-events-none absolute inset-x-0 bottom-0 h-20 bg-gradient-to-t from-background via-background/95 to-transparent" />
                 </button>
@@ -965,6 +1029,7 @@ function InlineDocument({ document, openInTab }: { document: DocumentRef; openIn
 }
 
 function DocsDirectiveCard({ attributes }: PluginMessageDirectiveProps) {
+  const panel = experimental_useAppPanel();
   const navigate = useBbNavigate();
   const document = parseDocumentRef(attributes);
   if (!document) {
@@ -978,14 +1043,18 @@ function DocsDirectiveCard({ attributes }: PluginMessageDirectiveProps) {
     navigate.toPluginPanel("docs", {
       subPath: `${document.vaultId}/${document.path}`,
     });
-  const openPreview = () => {
-    const opened = navigate.openThreadPanel({
-      actionId: "document",
-      title: document.title,
+  const openPreview = (title = document.title) => {
+    const opened = panel.openTab({
+      tab: {
+        id: "document",
+        context: { kind: "thread" },
+        availability: "action",
+      },
+      title,
       params: {
         vaultId: document.vaultId,
         path: document.path,
-        title: document.title,
+        title,
       },
     });
     if (!opened) openInDocs();
@@ -993,11 +1062,11 @@ function DocsDirectiveCard({ attributes }: PluginMessageDirectiveProps) {
   if (!/\.html?$/i.test(document.path))
     return <InlineDocument document={document} openInTab={openPreview} />;
   return (
-    <div className="my-3 flex h-11 items-center gap-1 rounded-lg border border-border bg-card px-2 shadow-sm transition-colors hover:bg-state-hover">
+    <div className="relative my-3 flex h-11 select-none items-center gap-1 rounded-lg border border-border bg-card px-2 shadow-sm transition-colors hover:bg-state-hover">
       <button
         type="button"
-        className="flex min-w-0 flex-1 items-center gap-2 rounded-md px-1 py-1 text-left focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring"
-        onClick={openPreview}
+        className="flex min-w-0 flex-1 cursor-pointer items-center gap-2 rounded-md px-1 py-1 text-left after:absolute after:inset-0 after:rounded-lg after:content-[''] focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring"
+        onClick={() => openPreview()}
       >
         <span className="flex size-7 shrink-0 items-center justify-center rounded-md bg-muted text-muted-foreground">
           <HugeiconsIcon icon={HtmlFile01Icon} className="size-4" />
@@ -1005,7 +1074,7 @@ function DocsDirectiveCard({ attributes }: PluginMessageDirectiveProps) {
         <span className="min-w-0 flex-1 truncate text-sm font-medium">{document.title}</span>
       </button>
       <Button
-        className="size-8 shrink-0"
+        className="relative size-8 shrink-0"
         size="icon"
         variant="ghost"
         aria-label="Open in Docs"
@@ -1018,51 +1087,34 @@ function DocsDirectiveCard({ attributes }: PluginMessageDirectiveProps) {
 }
 
 function HtmlPreview({ vaultId, path, title, panel = false }: DocumentRef & { panel?: boolean }) {
-  const rpc = useRpc<typeof docsRpcContract>();
-  const [state, setState] = useState<PreviewLease | { error: string } | null>(null);
-  useEffect(() => {
-    let active = true;
-    setState(null);
-    rpc
-      .call("preparePreview", {
-        vaultId,
-        path,
-      })
-      .then((lease) => {
-        if (active) setState(lease);
-      })
-      .catch((error: unknown) => {
-        if (active)
-          setState({
-            error: errorMessage(error),
-          });
-      });
-    return () => {
-      active = false;
-    };
-  }, [path, vaultId, rpc]);
-  if (!state) return <DocumentSkeleton />;
-  if ("error" in state)
+  const lease = useRpcQuery({
+    contract: docsRpcContract,
+    method: "preparePreview",
+    input: { vaultId, path },
+  });
+  if (!lease.data) {
+    if (!lease.error) return <DocumentSkeleton />;
     return (
       <div className={`text-sm text-destructive ${panel ? "" : "min-w-0 flex-1 p-6"}`}>
-        {state.error}
+        {lease.error.message}
       </div>
     );
+  }
   return (
     <iframe
-      className={`${panel ? "min-h-[32rem]" : "min-h-0"} flex-1 border-0 bg-white`}
+      className="min-h-0 flex-1 border-0 bg-white"
       sandbox="allow-scripts"
       title={title}
-      src={`${state.baseUrl}/${encodePath(path)}`}
+      src={`${lease.data.baseUrl}/${encodePath(path)}`}
     />
   );
 }
 
 function DocumentPicker() {
   const [subPath, setSubPath] = useState("");
-  const navigate = useBbNavigate();
+  const panel = experimental_useAppPanel();
   return (
-    <div className="flex h-full min-h-0 flex-col gap-3">
+    <div className="flex h-full min-h-0 flex-col gap-3 overflow-y-auto p-4">
       <p className="text-sm text-muted-foreground">Choose a document to open.</p>
       <NotesWorkspace
         subPath={subPath}
@@ -1075,8 +1127,12 @@ function DocumentPicker() {
               /\.(md|markdown|html?)$/i,
               "",
             );
-            navigate.openThreadPanel({
-              actionId: "document",
+            panel.openTab({
+              tab: {
+                id: "document",
+                context: { kind: "thread" },
+                availability: "action",
+              },
               title,
               params: { vaultId, path: filePath, title },
             });
@@ -1091,178 +1147,70 @@ function DocumentPanel({ params }: ExperimentalThreadActionTabProps) {
   const document = parseDocumentRef(params);
   const navigate = useBbNavigate();
   if (!document) return <DocumentPicker />;
-  if (!/\.html?$/i.test(document.path)) return <InlineDocument document={document} />;
+  if (!/\.html?$/i.test(document.path)) return <InlineDocument document={document} panel />;
   return (
     <div className="flex h-full min-h-0 flex-col">
-      <div className="flex h-10 shrink-0 items-center gap-2 border-b border-border pb-2">
-        <div className="min-w-0 flex-1 truncate text-sm font-medium">{document.title}</div>
-        <Button
-          className="size-8 shrink-0"
-          size="icon"
-          variant="ghost"
-          aria-label="Open in Docs"
-          onClick={() =>
-            navigate.toPluginPanel("docs", {
-              subPath: `${document.vaultId}/${document.path}`,
-            })
-          }
-        >
-          <HugeiconsIcon icon={ArrowUpRight01Icon} className="size-4" />
-        </Button>
-      </div>
+      <TooltipProvider delayDuration={200}>
+        <header className="flex shrink-0 items-center gap-2 border-b border-border px-3 py-1.5 text-xs text-muted-foreground">
+          <div className="flex min-w-0 flex-1 items-center gap-2">
+            <span className="shrink-0 font-semibold">Docs</span>
+            <span className="truncate opacity-70">{document.title}</span>
+          </div>
+          <DocumentAction
+            label="Open in Docs"
+            icon="ExternalLink"
+            onClick={() =>
+              navigate.toPluginPanel("docs", {
+                subPath: `${document.vaultId}/${document.path}`,
+              })
+            }
+          />
+        </header>
+      </TooltipProvider>
       <HtmlPreview {...document} panel />
     </div>
   );
 }
 
-type OpenedFileWatch = { watchId: string; sha256: string | null; renewWithinMs: number };
-
-/** Retry delay for a renewal that failed, such as a host that is away. */
-const OPENED_FILE_RETRY_MS = 60_000;
-
-/**
- * Keep a host watch on a file Docs cannot watch as a vault while the editor
- * shows it, and call `onChanged` with the file's hash when it moves off the loaded one.
- * A change arrives as a realtime event; each renewal also answers the hash,
- * which catches a change whose event was lost. A hidden page stops renewing
- * and lets the host's lease lapse, then renews when it is shown again.
- */
-function useOpenedFileWatch(
-  watch: (() => Promise<OpenedFileWatch>) | undefined,
-  loadedSha256: string | null,
-  onChanged: (sha256: string) => void,
-) {
-  const latest = useRef({ loadedSha256, onChanged });
-  latest.current = { loadedSha256, onChanged };
-  const watchId = useRef<string | null>(null);
-  const renewNow = useRef(() => {});
-  const loaded = loadedSha256 !== null;
-  const compare = useCallback((sha256: unknown) => {
-    // A missing or unhashable file keeps the editable document.
-    if (typeof sha256 === "string" && sha256 !== latest.current.loadedSha256) {
-      latest.current.onChanged(sha256);
-    }
-  }, []);
-
-  useEffect(() => {
-    if (!watch || !loaded) return;
-    let live = true;
-    let timer: ReturnType<typeof setTimeout> | null = null;
-    const renew = () => {
-      if (timer) clearTimeout(timer);
-      timer = null;
-      if (document.visibilityState === "hidden") return;
-      watch()
-        .then((answer) => {
-          if (!live) return null;
-          watchId.current = answer.watchId;
-          compare(answer.sha256);
-          timer = setTimeout(renew, answer.renewWithinMs);
-          return null;
-        })
-        .catch(() => {
-          if (live) timer = setTimeout(renew, OPENED_FILE_RETRY_MS);
-        });
-    };
-    const onVisibility = () => {
-      if (document.visibilityState === "visible") renew();
-    };
-    renewNow.current = renew;
-    document.addEventListener("visibilitychange", onVisibility);
-    renew();
-    return () => {
-      live = false;
-      if (timer) clearTimeout(timer);
-      document.removeEventListener("visibilitychange", onVisibility);
-      renewNow.current = () => {};
-    };
-  }, [watch, loaded, compare]);
-
-  useRealtime(
-    "opened-file-changed",
-    useCallback(
-      (payload: unknown) => {
-        if (!isRecord(payload) || watchId.current === null || payload.watchId !== watchId.current)
-          return;
-        // No hash: the host lost its watch, so re-arm and compare.
-        if ("sha256" in payload) compare(payload.sha256);
-        else renewNow.current();
-      },
-      [compare],
-    ),
-  );
-
-  // Events sent while realtime was down are lost.
-  const connection = useRealtimeConnectionState();
-  const previousConnection = useRef(connection);
-  useEffect(() => {
-    if (previousConnection.current !== "connected" && connection === "connected") {
-      renewNow.current();
-    }
-    previousConnection.current = connection;
-  }, [connection]);
-}
-
 function SavedDocumentEditor({
-  io,
+  state,
+  session,
   onUpload,
-  onReload,
-  watchFile,
+  onSaveCopy,
   errorHint = "",
+  active = true,
 }: {
-  io: DocumentIO;
+  state: DocumentState;
+  session: DocumentSession;
   onUpload(file: File): Promise<{ markdownPath: string }>;
-  onReload?(): void;
-  /** Watches a file Docs cannot watch as a vault; a clean document refreshes, a dirty one reports a conflict. */
-  watchFile?(): Promise<OpenedFileWatch>;
+  onSaveCopy?(draft: string): void;
   errorHint?: string;
+  active?: boolean;
 }) {
-  const { state, session } = useSavedDocument(io);
-  const loadedSha256 = state.loaded ? state.sha256 : null;
-  // A save's own change can arrive before the save answers: compare once it settles.
-  useOpenedFileWatch(watchFile, loadedSha256, (sha256) => void session.refreshIfChanged(sha256));
-  if (!state.loaded)
-    return state.error ? (
+  const content = contentOf(state);
+  if (content === null)
+    return state.phase !== "unavailable" ? (
+      <DocumentSkeleton />
+    ) : state.reason === "error" ? (
       <div className="min-w-0 flex-1 p-6 text-sm text-destructive">
-        {state.error}
+        {state.message}
         {errorHint}
       </div>
     ) : (
-      <DocumentSkeleton />
+      <div className="min-w-0 flex-1">
+        <DocumentNotices state={state} session={session} />
+      </div>
     );
   return (
     <div className="flex min-h-0 min-w-0 flex-1 flex-col">
-      {state.conflict && (
-        <div className="flex items-center gap-2 border-b border-border bg-muted px-4 py-2 text-xs">
-          Changed on disk.
-          <Button
-            size="sm"
-            variant="ghost"
-            onClick={() => (onReload ? onReload() : void session.reload())}
-          >
-            Reload
-          </Button>
-          <Button
-            size="sm"
-            variant="ghost"
-            onClick={() => void session.flush(true).catch(() => undefined)}
-          >
-            Overwrite
-          </Button>
-        </div>
-      )}
-      {state.error && !state.conflict && (
-        <div className="border-b border-border px-4 py-2 text-xs text-destructive">
-          {state.error}
-        </div>
-      )}
+      <DocumentNotices state={state} session={session} onSaveCopy={onSaveCopy} />
       <TiptapEditor
-        initialValue={state.initialContent}
-        value={state.draft}
-        previewBaseUrl={state.previewBaseUrl}
-        notePath={state.previewPath}
+        value={content.draft}
+        active={active}
+        disabled={state.phase !== "loaded" || state.mode !== "editing"}
+        previewBaseUrl={content.base.previewBaseUrl}
+        notePath={content.base.previewPath}
         onUpload={onUpload}
-        onFirstRender={session.initialize}
         onMarkdownChange={session.edit}
       />
     </div>
@@ -1272,69 +1220,148 @@ function SavedDocumentEditor({
 function NotePane({
   vaultId,
   notePath,
-  onChanged,
+  vaultError,
+  active,
+  onReady,
   onRenamed,
+  onOpen,
 }: {
   vaultId: string;
   notePath: string;
-  onChanged(): void;
+  vaultError: string | null;
+  active: boolean;
+  onReady(): void;
   onRenamed(path: string): void;
+  onOpen(path: string): void;
 }) {
   const rpc = useRpc<typeof docsRpcContract>();
-  const callbacks = useRef({ onChanged, onRenamed });
-  callbacks.current = { onChanged, onRenamed };
-  const { io, upload } = useMemo(() => {
-    let path = notePath;
-    const io: DocumentIO = {
-      delay: 700,
-      read: async () => {
-        const [file, lease] = await Promise.all([
-          rpc.call("readNote", { vaultId, path }),
-          rpc.call("preparePreview", { vaultId, path }),
-        ]);
-        return {
-          content: file.content,
-          sha256: file.sha256,
-          previewBaseUrl: lease.baseUrl,
-          previewPath: path,
-          proposal: null,
-        };
-      },
-      write: (content, expectedSha256) =>
-        rpc.call("saveNote", {
+  const { state, session } = useVaultDocument(vaultId, notePath, {
+    showsProposals: false,
+    vaultError,
+  });
+  const saveCopy = useSaveCopy(vaultId, state.path);
+  const renamed = state.path !== notePath ? state.path : null;
+  const onRenamedRef = useRef(onRenamed);
+  useEffect(() => {
+    onRenamedRef.current = onRenamed;
+  });
+  useEffect(() => {
+    if (renamed !== null) onRenamedRef.current(renamed);
+  }, [renamed]);
+  const ready = state.phase !== "loading";
+  const onReadyRef = useRef(onReady);
+  useEffect(() => {
+    onReadyRef.current = onReady;
+  });
+  useEffect(() => {
+    if (ready) onReadyRef.current();
+  }, [ready]);
+  return (
+    <SavedDocumentEditor
+      state={state}
+      session={session}
+      active={active}
+      onSaveCopy={(draft) =>
+        void saveCopy(draft).then((created) => {
+          if (created !== null) onOpen(created);
+        })
+      }
+      onUpload={async (file) => {
+        const result = await rpc.call("uploadAttachment", {
           vaultId,
-          path,
-          content,
-          ...(expectedSha256 === null ? {} : { expectedSha256 }),
-        }),
-      afterSave: async () => {
-        callbacks.current.onChanged();
-        const renamed = await rpc.call("renameToTitle", { vaultId, path });
-        if (renamed.path !== path) {
-          path = renamed.path;
-          callbacks.current.onRenamed(path);
-        }
-      },
-    };
-    const upload = async (file: File) => {
-      const result = await rpc.call("uploadAttachment", {
-        vaultId,
-        notePath: path,
-        name: file.name,
-        content: await fileToBase64(file),
-      });
-      return { markdownPath: result.markdownPath };
-    };
-    return { io, upload };
-  }, [rpc, vaultId, notePath]);
-  return <SavedDocumentEditor io={io} onUpload={upload} onReload={() => location.reload()} />;
+          notePath: state.path,
+          name: file.name,
+          content: await fileToBase64(file),
+        });
+        return { markdownPath: result.markdownPath };
+      }}
+    />
+  );
+}
+
+const SWITCH_REVEAL_MS = 1_000;
+
+function NoteSwitcher({
+  vaultId,
+  notePath,
+  vaultError,
+  onRenamed,
+  onOpen,
+}: {
+  vaultId: string;
+  notePath: string;
+  vaultError: string | null;
+  onRenamed(path: string): void;
+  onOpen(path: string): void;
+}) {
+  const target = vaultDocumentSession(vaultId, notePath, false).id;
+  const [shown, setShown] = useState({ vaultId, notePath, id: target });
+  const pending = shown.id !== target;
+  const reveal = useCallback(
+    () => setShown({ vaultId, notePath, id: target }),
+    [vaultId, notePath, target],
+  );
+  useEffect(() => {
+    if (!pending) return;
+    const timeout = window.setTimeout(reveal, SWITCH_REVEAL_MS);
+    return () => window.clearTimeout(timeout);
+  }, [pending, reveal]);
+  const panes = pending
+    ? [shown, { vaultId, notePath, id: target }]
+    : [{ vaultId, notePath, id: target }];
+  return panes.map((pane) => {
+    const visible = pane.id === shown.id;
+    return (
+      <div
+        key={pane.id}
+        hidden={!visible}
+        className={visible ? "flex min-h-0 min-w-0 flex-1" : undefined}
+      >
+        <NotePane
+          vaultId={pane.vaultId}
+          notePath={pane.notePath}
+          vaultError={vaultError}
+          active={visible}
+          onReady={pane.id === target ? reveal : () => undefined}
+          onRenamed={onRenamed}
+          onOpen={onOpen}
+        />
+      </div>
+    );
+  });
 }
 
 function DocsFileOpener({ path: filePath, source }: PluginFileOpenerProps) {
-  const rpc = useRpc<typeof docsRpcContract>();
   const navigate = useBbNavigate();
-  // bb names a thread's host file by its environment; the server resolves the host.
-  const [openedHostId, setOpenedHostId] = useState<string | null>(null);
+  const openerSource = useMemo(
+    () => ({
+      kind: source.kind,
+      threadId: source.threadId,
+      environmentId: source.environmentId,
+      projectId: source.projectId,
+      ...(source.experimental_hostId === undefined
+        ? {}
+        : { experimental_hostId: source.experimental_hostId }),
+    }),
+    [
+      source.environmentId,
+      source.experimental_hostId,
+      source.kind,
+      source.projectId,
+      source.threadId,
+    ],
+  );
+  const session = documentSession(
+    () => JSON.stringify(["opener", openerSource, filePath]),
+    filePath,
+    { showsProposals: false, delay: 700 },
+  );
+  const query = useRpcQuery({
+    contract: docsRpcContract,
+    method: "openFile",
+    input: { source: openerSource, path: filePath },
+  });
+  const openedHostId = query.data?.hostId ?? null;
   const liveFileTarget = useMemo<ExperimentalLiveFileTarget | null>(() => {
     switch (source.kind) {
       case "workspace":
@@ -1355,55 +1382,39 @@ function DocsFileOpener({ path: filePath, source }: PluginFileOpenerProps) {
           : { kind: source.kind, threadId: source.threadId, path: filePath };
     }
   }, [filePath, openedHostId, source]);
-  const openerSource = useMemo(
-    () => ({
-      kind: source.kind,
-      threadId: source.threadId,
-      environmentId: source.environmentId,
-      projectId: source.projectId,
-      ...(source.experimental_hostId === undefined
-        ? {}
-        : { experimental_hostId: source.experimental_hostId }),
-    }),
-    [
-      source.environmentId,
-      source.experimental_hostId,
-      source.kind,
-      source.projectId,
-      source.threadId,
-    ],
-  );
-  const io = useMemo<DocumentIO>(
-    () => ({
-      delay: 700,
-      read: async () => {
-        const { file, preview, previewPath, hostId } = await rpc.call("openFile", {
-          source: openerSource,
-          path: filePath,
-        });
-        setOpenedHostId(hostId);
-        return {
-          content: file.content,
-          sha256: file.sha256,
-          previewBaseUrl: preview.baseUrl,
-          previewPath,
-          proposal: null,
-        };
+  const save = useRpcMutation({
+    contract: docsRpcContract,
+    method: "saveOpenedFile",
+  });
+  const snapshot = useMemo<DocumentSnapshot | undefined>(
+    () =>
+      query.data && {
+        content: query.data.file.content,
+        sha256: query.data.file.sha256,
+        proposal: null,
+        previewBaseUrl: query.data.preview.baseUrl,
+        previewPath: query.data.previewPath,
       },
-      write: (content, expectedSha256) =>
-        rpc.call("saveOpenedFile", {
+    [query.data],
+  );
+  const state = useDocumentSession(session, {
+    snapshot,
+    error: query.error?.message ?? null,
+    writer: {
+      renamesToTitle: false,
+      save: async (target, content, expectedSha256) => {
+        const result = await save.mutate({
           source: openerSource,
-          path: filePath,
+          path: target,
           content,
-          ...(expectedSha256 === null ? {} : { expectedSha256 }),
-        }),
-    }),
-    [rpc, openerSource, filePath],
-  );
-  const watchFile = useCallback(
-    () => rpc.call("watchOpenedFile", { source: openerSource, path: filePath }),
-    [rpc, openerSource, filePath],
-  );
+          expectedSha256,
+        });
+        if (result.outcome === "conflict") throw new Error("This document changed elsewhere.");
+        return { path: target, sha256: result.sha256 };
+      },
+      refetch: query.refetch,
+    },
+  });
   return (
     <div className="flex min-h-0 min-w-0 flex-1 flex-col">
       {liveFileTarget === null ? null : (
@@ -1429,8 +1440,8 @@ function DocsFileOpener({ path: filePath, source }: PluginFileOpenerProps) {
         </div>
       )}
       <SavedDocumentEditor
-        io={io}
-        watchFile={watchFile}
+        state={state}
+        session={session}
         errorHint=" — use the tab's Open with menu to choose another viewer."
         onUpload={async () => {
           throw new Error("Add this file to a Docs vault before uploading images");
@@ -1567,6 +1578,8 @@ function NotesSidebarNavigation(props: NotesSidebarNavigationProps) {
 
 function Tree({
   data,
+  refreshError,
+  onRefresh,
   selectedPath,
   onOpen,
   onNewNote,
@@ -1578,6 +1591,8 @@ function Tree({
   onBindVault,
 }: {
   data: NotesData;
+  refreshError: string | null;
+  onRefresh(): void;
   selectedPath: string | null;
   onOpen(path: string): void;
   onNewNote(): void;
@@ -1717,11 +1732,17 @@ function Tree({
           query={query}
           searchOpen={searchOpen}
           onQueryChange={setQuery}
-          onSearchOpenChange={setSearchOpen}
+          onSearchOpenChange={(open) => {
+            setSearchOpen(open);
+            if (open) onRefresh();
+          }}
           onNewNote={onNewNote}
           onNewFolder={onNewFolder}
         />
       </div>
+      {refreshError && !data.error ? (
+        <output className="p-3 text-xs text-destructive">{refreshError}</output>
+      ) : null}
       <nav aria-label="Notes" className="relative flex min-h-0 flex-1 flex-col">
         {data.error ? (
           <div className="grid gap-2 p-3 text-xs">
@@ -1861,7 +1882,6 @@ function VaultHostChooser({
   );
 }
 
-const MARKDOWN_PATH = /\.(md|markdown)$/i;
 const MDX_PATH = /\.mdx$/i;
 
 function parseRoute(subPath: string): {
@@ -1889,8 +1909,28 @@ function NotesWorkspace({
   onNavigate?(subPath: string, replace?: boolean): void;
   onBrowseDefault?(): void;
 }) {
-  const rpc = useRpc<typeof docsRpcContract>();
   const navigate = useBbNavigate();
+  const rpc = useRpc<typeof docsRpcContract>();
+  const createNoteMutation = useRpcMutation({
+    contract: docsRpcContract,
+    method: "createNote",
+  });
+  const createFolderMutation = useRpcMutation({
+    contract: docsRpcContract,
+    method: "createFolder",
+  });
+  const createVaultMutation = useRpcMutation({
+    contract: docsRpcContract,
+    method: "createVault",
+  });
+  const deletePathMutation = useRpcMutation({
+    contract: docsRpcContract,
+    method: "deletePath",
+  });
+  const movePathMutation = useRpcMutation({
+    contract: docsRpcContract,
+    method: "movePath",
+  });
   const navigateTo = useCallback(
     (next: string, replace?: boolean) => {
       if (onNavigate) onNavigate(next, replace);
@@ -1961,7 +2001,24 @@ function NotesWorkspace({
     };
   }, [sdk, vaultDialogOpen]);
 
+  const pane =
+    !navigationOnly && activeVaultId && filePath && /\.(md|markdown)$/i.test(filePath) ? (
+      <NoteSwitcher
+        vaultId={activeVaultId}
+        notePath={filePath}
+        vaultError={error !== null && /unknown vault/i.test(error) ? error : null}
+        onRenamed={(next) => open(next, true)}
+        onOpen={(next) => open(next)}
+      />
+    ) : null;
+
   if (!data || !activeVaultId) {
+    if (pane && route.vaultId)
+      return (
+        <div className="flex min-h-0 flex-1 flex-col">
+          <div className="flex min-h-0 flex-1">{pane}</div>
+        </div>
+      );
     if (error)
       return (
         <div className="flex min-h-0 flex-1 flex-col items-center justify-center gap-3 p-6 text-center text-sm">
@@ -1987,17 +2044,17 @@ function NotesWorkspace({
 
   const selectedFolder = filePath ? dirname(filePath) : "";
   const newNote = () =>
-    void rpc
-      .call("createNote", {
+    void createNoteMutation
+      .mutate({
         vaultId: activeVaultId,
         parent: selectedFolder,
         name: "Untitled",
       })
       .then((value) => {
-        if (isCurrentVault(activeVaultId)) {
-          refresh();
-          open(value.path);
-        }
+        if (isCurrentVault(activeVaultId)) open(value.path);
+      })
+      .catch((error: unknown) => {
+        toast.error(`Could not create a note: ${errorMessage(error)}`);
       });
   const createFolder = async () => {
     const name = folderName.trim();
@@ -2005,11 +2062,13 @@ function NotesWorkspace({
     setFolderError(null);
     const target = selectedFolder ? `${selectedFolder}/${name}` : name;
     try {
-      await rpc.call("createFolder", { vaultId: activeVaultId, path: target });
+      await createFolderMutation.mutate({
+        vaultId: activeVaultId,
+        path: target,
+      });
       if (!isCurrentVault(activeVaultId)) return;
       setFolderName("");
       setFolderDialogOpen(false);
-      refresh();
     } catch (error) {
       setFolderError(errorMessage(error));
     }
@@ -2021,7 +2080,7 @@ function NotesWorkspace({
     if (!name || !rootPath || !vaultHostId) return;
     setVaultError(null);
     try {
-      const value = await rpc.call("createVault", { name, rootPath, hostId: vaultHostId });
+      const value = await createVaultMutation.mutate({ name, rootPath, hostId: vaultHostId });
       if (!isCurrentVault(activeVaultId)) return;
       setVaultName("");
       setVaultRootPath("");
@@ -2044,12 +2103,11 @@ function NotesWorkspace({
 
   const deleteFile = async (path: string) => {
     try {
-      await rpc.call("deletePath", {
+      await deletePathMutation.mutate({
         vaultId: activeVaultId,
         path,
       });
       if (!isCurrentVault(activeVaultId)) return;
-      refresh();
       if (filePath === path) {
         navigateTo(activeVaultId, true);
       }
@@ -2063,13 +2121,12 @@ function NotesWorkspace({
     const fileName = sourcePath.split("/").at(-1) ?? sourcePath;
     const destinationPath = targetFolder ? `${targetFolder}/${fileName}` : fileName;
     try {
-      await rpc.call("movePath", {
+      await movePathMutation.mutate({
         vaultId: activeVaultId,
         from: sourcePath,
         to: destinationPath,
       });
       if (!isCurrentVault(activeVaultId)) return;
-      refresh();
       if (filePath === sourcePath) open(destinationPath, true);
       toast.success(
         targetFolder
@@ -2087,6 +2144,8 @@ function NotesWorkspace({
         {navigationOnly ? (
           <Tree
             data={data}
+            refreshError={error}
+            onRefresh={refresh}
             selectedPath={filePath}
             onOpen={open}
             onNewNote={newNote}
@@ -2097,17 +2156,8 @@ function NotesWorkspace({
             onAddVault={() => setVaultDialogOpen(true)}
             onBindVault={(hostId) => void bindVault(hostId)}
           />
-        ) : filePath && MARKDOWN_PATH.test(filePath) ? (
-          <NotePane
-            key={`${activeVaultId}:${filePath}`}
-            vaultId={activeVaultId}
-            notePath={filePath}
-            onChanged={refresh}
-            onRenamed={(next) => {
-              refresh();
-              open(next, true);
-            }}
-          />
+        ) : pane ? (
+          pane
         ) : filePath && /\.html?$/i.test(filePath) ? (
           <HtmlPreview
             key={`${activeVaultId}:${filePath}`}
@@ -2288,18 +2338,10 @@ export default definePluginApp((app) => {
   app.slots.navPanel({
     id: "docs",
     title: "Docs",
-    icon: "FileText",
+    icon: "scott-docs/plugin",
     path: "docs",
     component: NotesPanel,
-  });
-  app.slots.experimental_tab({
-    context: { kind: "nav-panel", panelId: "docs" },
-    availability: "fixed",
-    id: "navigation",
-    title: "Navigation",
-    icon: "ListView",
-    component: NotesNavigationPanel,
-    layout: "flush",
+    experimental_sidebar: NotesNavigationPanel,
   });
   app.slots.experimental_tab({
     context: { kind: "thread" },
@@ -2308,6 +2350,7 @@ export default definePluginApp((app) => {
     title: "Document",
     icon: "FileText",
     component: DocumentPanel,
+    layout: "flush",
   });
   app.slots.fileOpener({
     id: "docs",

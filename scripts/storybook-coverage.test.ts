@@ -7,9 +7,16 @@ import { previewSurfaceClass } from "../.storybook/surfaces";
 // Explicit surface inventory. Each entry requires a particular story and its
 // production import/registration, so a lone Button story cannot satisfy coverage.
 const surfaces: Record<string, Record<string, string[]>> = {
-  "agent-instructions": { rules: ["RuleCard"], screens: ["../src/app/app"] },
+  "agent-instructions": {
+    rules: ["RuleCard"],
+    screens: ["../src/app/app"],
+    prompts: ["../src/app/app"],
+    documents: ["../src/app/app"],
+  },
   agentation: { panel: ["AnnotationPanel"] },
   amp: { oracle: ["../app"] },
+  bots: { avatar: ["AvatarAppearance", "BotIcon"] },
+  "boat-sandbox": { "machine-inputs": ["../src/app/app", "machineProviderInputs"] },
   "code-review": {
     comments: ["CommentForm"],
     explorer: ["FileExplorer"],
@@ -17,17 +24,19 @@ const surfaces: Record<string, Record<string, string[]>> = {
     status: ["PrStateBadge", "ReviewStateBadge", "BranchStatusChip"],
     sync: ["SyncState"],
   },
-  devin: { cloud: ["../src/app/app"] },
+  devin: { cloud: ["../src/app/app"], branding: ["DevinIcon"] },
   dotfiles: { editor: ["WorkingFileEditor", "HostPicker"], screens: ["DotfilesPage"] },
+  "gcp-machine": { wake: ["createWakeIndicator"] },
   "gh-stack": { files: ["ChangedFileTree"], stack: ["../app"] },
   gitbutler: {
     files: ["FileList", "WorkspaceSkeleton", "Notice"],
     workspace: ["StackLane", "BranchActions", "Conflicts"],
     history: ["OperationHistory"],
   },
-  "gtd-sidebar": { threads: ["ThreadCard", "RenameProvider"], indicators: ["StatusGlyph"] },
+  "gtd-sidebar": { threads: ["ThreadCard"], "bot-cards": ["BotRow", "PinnedBotGrid"] },
   html: { tweaks: ["TweakPanel"] },
-  "kitchen-sink": { comparison: ["SmartImageCompareDirective", "DevinIcon"] },
+  genui: { gallery: ["../app", "nav"] },
+  "kitchen-sink": { "thread-details": ["../src/app/app"] },
   "magic-compose": { composer: ["../app", "composerAction"] },
   slopcop: { rules: ["../app", "nav"] },
   monokai: {
@@ -38,7 +47,6 @@ const surfaces: Record<string, Record<string, string[]>> = {
       "export:SurfaceComposition",
     ],
   },
-  "prompt-editor": { editor: ["../src/app/app"] },
   "scott-docs": { documents: ["../app"], cards: ["../app"] },
   "scott-tasks": {
     views: ["ListView", "BoardView", "DetailView", "ManagePanel"],

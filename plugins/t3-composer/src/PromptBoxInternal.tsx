@@ -1,4 +1,6 @@
 import { SaveDraftAction } from "./SaveDraftAction";
+import { ComposerPermissionControl } from "./ComposerPermissionControl";
+import { ComposerModelControls } from "./model-picker/ComposerModelControls";
 import {
   experimental_ComposerRoot as ComposerRoot,
   experimental_FailedVoiceRecordings as FailedVoiceRecordings,
@@ -19,7 +21,6 @@ import {
   type ExperimentalComposerCommandSuggestion,
   type ExperimentalComposerEditor,
   type ExperimentalComposerEditorState,
-  type ExperimentalComposerAction,
   type ExperimentalComposerInput,
   type ExperimentalDroppedThreadMention,
   type ExperimentalComposerPromptAction as PromptBoxAction,
@@ -122,7 +123,7 @@ import {
   ComposerEditorSlot,
 } from "./ComposerEditorSlot";
 import { isModifierSubmitKeyEvent } from "./modifier-submit-key";
-import { composerSubmittingBlockedReason } from "./composer-submit-gate";
+import { describeSubmitBlocker, submitBlocker } from "./composer-submit-gate";
 
 const PROMPTBOX_MIN_HEIGHT = 68;
 const DEFAULT_MENTION_TRIGGER = "@";
@@ -936,6 +937,13 @@ function isIPadHardwareEnterCandidate(event: KeyboardEvent): boolean {
   return event.key === "Enter" && (event.code === "Enter" || event.code === "NumpadEnter");
 }
 
+/** An ArrowUp walk through prompt history; `original` is restored past the newest entry. */
+interface HistorySession {
+  index: number;
+  original: ComposerDraftSnapshot;
+  recalled: ComposerDraftSnapshot;
+}
+
 export function PromptBoxInternal({
   id,
   onEscape,
@@ -1117,14 +1125,7 @@ export function PromptBoxInternal({
   const commandError = commandSearch.status === "error";
   const [selectedSuggestionKey, setSelectedSuggestionKey] = useState<string | null>(null);
   const [expandedImageIndex, setExpandedImageIndex] = useState<number | null>(null);
-  const [activeHistoryIndex, setActiveHistoryIndex] = useState<number | null>(null);
-  const [temporaryHistoryDraft, setTemporaryHistoryDraft] = useState<ComposerDraftSnapshot | null>(
-    null,
-  );
-  const [recalledHistoryDraft, setRecalledHistoryDraft] = useState<ComposerDraftSnapshot | null>(
-    null,
-  );
-  const hasActiveHistorySessionRef = useRef(false);
+  const [historySession, setHistorySession] = useState<HistorySession | null>(null);
   const isVoiceRecording = voice?.state === "recording";
   const isVoiceProcessing = voice?.state === "transcribing";
   const showVoiceActionGroup = isVoiceRecording || isVoiceProcessing;
@@ -1249,11 +1250,10 @@ export function PromptBoxInternal({
     (!showVoiceActionGroup ||
       (value.trim().length === 0 && attachments.length === 0 && !pendingUploads?.length));
   const effectivePlaceholder = showCompactLayout ? compact.placeholder : placeholder;
-  const composerKey = renderer.key;
+  const composerKey = composer.key;
   const composerInputLocked = renderer.inputLocked;
   const composerLayout = showCompactLayout ? "compact" : "expanded";
-  const composerView = renderer.view;
-  const composerScopeKey = JSON.stringify(composerView.scope);
+  const composerScopeKey = JSON.stringify(composer.scope);
   const decorationSources = renderer.decorationSources;
   const decorationSourcesRef = useRef(decorationSources);
   decorationSourcesRef.current = decorationSources;
@@ -1969,46 +1969,21 @@ export function PromptBoxInternal({
     scheduleRevealEditorSelection();
   }, [minHeight, scheduleRevealEditorSelection]);
 
-  const resetHistorySession = useCallback(() => {
-    if (!hasActiveHistorySessionRef.current) return;
-    hasActiveHistorySessionRef.current = false;
-    setActiveHistoryIndex(null);
-    setTemporaryHistoryDraft(null);
-    setRecalledHistoryDraft(null);
-  }, []);
-
   useEffect(() => {
-    if (!history) {
-      resetHistorySession();
-      return;
-    }
-    if (history.entries.length === 0) {
-      resetHistorySession();
-      return;
-    }
-    if (activeHistoryIndex !== null && activeHistoryIndex >= history.entries.length) {
-      resetHistorySession();
-    }
-  }, [activeHistoryIndex, history, resetHistorySession]);
+    setHistorySession(null);
+  }, [history?.resetKey]);
 
+  // The session ends when BB changes the entry under it or the recalled draft is edited.
   useEffect(() => {
-    resetHistorySession();
-  }, [history?.resetKey, resetHistorySession]);
-
-  useEffect(() => {
-    if (!history || activeHistoryIndex === null || !recalledHistoryDraft) {
-      return;
-    }
-    const activeHistoryEntry = history.entries[activeHistoryIndex];
-    if (!activeHistoryEntry || !areDraftsEqual(activeHistoryEntry, recalledHistoryDraft)) {
-      resetHistorySession();
-      return;
-    }
-    if (areDraftsEqual(history.currentDraft, recalledHistoryDraft)) {
-      return;
-    }
-    resetHistorySession();
-  }, [activeHistoryIndex, history, recalledHistoryDraft, resetHistorySession]);
+    if (historySession === null) return;
+    const entry = history?.entries[historySession.index];
+    const intact =
+      history !== undefined &&
+      entry !== undefined &&
+      areDraftsEqual(entry, historySession.recalled) &&
+      areDraftsEqual(history.currentDraft, historySession.recalled);
+    if (!intact) setHistorySession(null);
+  }, [history, historySession]);
 
   useLayoutEffect(() => {
     const fromHeight = lastObservedHeightRef.current;
@@ -2525,27 +2500,23 @@ export function PromptBoxInternal({
     [getTextBeforeCursor, insertTextAtCursor, sendVoiceTranscript, playVoiceCompletionTransition],
   );
 
-  const canSubmitActionAfterVoice = (action: ExperimentalComposerAction | null) =>
-    action !== null &&
-    (!action.requiresInput || hasSubmittableInput) &&
-    !isAttaching &&
-    !isSubmitting &&
-    !submitDisabled;
-  const canSubmitAction = (action: ExperimentalComposerAction | null) =>
-    canSubmitActionAfterVoice(action) && !showVoiceActionGroup;
-  const canSubmitVoiceTranscript =
-    hasSubmittableInput && canSubmitActionAfterVoice(primarySubmitAction);
-  const canPrimarySubmit = canSubmitAction(primarySubmitAction);
-  const canSubmit = hasSubmittableInput && canPrimarySubmit;
-  const canModifierSubmit = canSubmitAction(modifierSubmitAction);
-  const submittingBlockedReason = composerSubmittingBlockedReason({
-    canSubmit: canPrimarySubmit,
+  const submitContext = {
     hasSubmittableInput,
     isAttaching,
     isSubmitting,
     voiceActive: showVoiceActionGroup,
-    submitDisabledReason,
-  });
+    disabled: submitDisabled,
+    disabledReason: submitDisabledReason,
+  };
+  const primaryBlocker = submitBlocker(primarySubmitAction, submitContext);
+  const canPrimarySubmit = primaryBlocker === null;
+  const canSubmit = hasSubmittableInput && canPrimarySubmit;
+  const canSubmitVoiceTranscript =
+    hasSubmittableInput &&
+    submitBlocker(primarySubmitAction, submitContext, { allowVoice: true }) === null;
+  const canModifierSubmit =
+    modifierSubmitAction !== null && submitBlocker(modifierSubmitAction, submitContext) === null;
+  const submittingBlockedReason = describeSubmitBlocker(primaryBlocker);
   const composerEditorState = useMemo<ExperimentalComposerEditorState>(
     () => ({
       layout: composerLayout,
@@ -2777,6 +2748,8 @@ export function PromptBoxInternal({
 
   const handlePromptBoxMouseDown = useCallback(
     (event: PromptBoxMouseDownEvent) => {
+      // React bubbles events from portaled menus here too; those are not the box's chrome.
+      if (!(event.target instanceof Node) || !event.currentTarget.contains(event.target)) return;
       if (!isPromptBoxChromeTarget(event.target)) return;
 
       const currentEditor = editorRef.current;
@@ -2809,14 +2782,10 @@ export function PromptBoxInternal({
         currentEditor !== undefined &&
         selection !== undefined &&
         selection.from >= currentEditor.state.doc.content.size - 1;
-      const activeHistoryEntry =
-        history && activeHistoryIndex !== null ? history.entries[activeHistoryIndex] : null;
-      const hasSelectedHistoryEntry = Boolean(
-        history &&
-        activeHistoryEntry !== null &&
-        activeHistoryEntry !== undefined &&
-        areDraftsEqual(history.currentDraft, activeHistoryEntry),
-      );
+      const hasSelectedHistoryEntry =
+        history !== undefined &&
+        historySession !== null &&
+        areDraftsEqual(history.currentDraft, historySession.recalled);
       const canNavigateHistory =
         history !== undefined &&
         !hasArrowNavigationModifier &&
@@ -2874,36 +2843,31 @@ export function PromptBoxInternal({
       if (history) {
         if (event.key === "ArrowUp" && canNavigateHistory && history.entries.length > 0) {
           event.preventDefault();
-          const nextHistoryIndex =
-            activeHistoryIndex === null
+          const index =
+            historySession === null
               ? 0
-              : Math.min(activeHistoryIndex + 1, history.entries.length - 1);
-          hasActiveHistorySessionRef.current = true;
-          if (activeHistoryIndex === null) {
-            setTemporaryHistoryDraft(history.currentDraft);
-          }
-          setActiveHistoryIndex(nextHistoryIndex);
-          const nextDraft = history.entries[nextHistoryIndex];
-          setRecalledHistoryDraft(nextDraft);
-          applyHistoryDraft(nextDraft);
+              : Math.min(historySession.index + 1, history.entries.length - 1);
+          const recalled = history.entries[index];
+          setHistorySession({
+            index,
+            original: historySession?.original ?? history.currentDraft,
+            recalled,
+          });
+          applyHistoryDraft(recalled);
           return true;
         }
 
-        if (event.key === "ArrowDown" && canNavigateHistory && activeHistoryIndex !== null) {
+        if (event.key === "ArrowDown" && canNavigateHistory && historySession !== null) {
           event.preventDefault();
-          if (activeHistoryIndex === 0) {
-            if (temporaryHistoryDraft) {
-              applyHistoryDraft(temporaryHistoryDraft);
-            }
-            resetHistorySession();
+          if (historySession.index === 0) {
+            applyHistoryDraft(historySession.original);
+            setHistorySession(null);
             return true;
           }
-
-          const nextHistoryIndex = activeHistoryIndex - 1;
-          setActiveHistoryIndex(nextHistoryIndex);
-          const nextDraft = history.entries[nextHistoryIndex];
-          setRecalledHistoryDraft(nextDraft);
-          applyHistoryDraft(nextDraft);
+          const index = historySession.index - 1;
+          const recalled = history.entries[index];
+          setHistorySession({ ...historySession, index, recalled });
+          applyHistoryDraft(recalled);
           return true;
         }
       }
@@ -2950,24 +2914,22 @@ export function PromptBoxInternal({
       return true;
     },
     [
-      activeHistoryIndex,
       activeSuggestions,
       applyHistoryDraft,
       applyTrigger,
       dispatchAppCommandKey,
       handleComposerMenuKeyDown,
       history,
+      historySession,
       isPointerCoarse,
       onEscape,
       onModifierSubmit,
       postCompositionKeyDownEvents,
-      resetHistorySession,
       selectedIndex,
       setPendingCommandSubmit,
       showTypeaheadMenu,
       submitModifierPrompt,
       submitPrompt,
-      temporaryHistoryDraft,
     ],
   );
 
@@ -3055,6 +3017,24 @@ export function PromptBoxInternal({
               onExpandedImageIndexChange={setExpandedImageIndex}
               onRemoveAttachment={onUpdateAttachments ? removeAttachment : undefined}
             />
+          ) : null}
+          {!showCompactLayout ? (
+            <>
+              <div data-promptbox-expanded-only="" inert={showVoiceActionGroup ? true : undefined}>
+                <AttachmentPreview
+                  attachments={attachments}
+                  pendingUploads={pendingUploads}
+                  attachmentProjectId={attachmentProjectId}
+                  expandedImageIndex={expandedImageIndex}
+                  onExpandedImageIndexChange={setExpandedImageIndex}
+                  onRemoveAttachment={onUpdateAttachments ? removeAttachment : undefined}
+                />
+
+                {attachmentError ? (
+                  <div className="mx-3 mb-1 mt-1 text-xs text-destructive">{attachmentError}</div>
+                ) : null}
+              </div>
+            </>
           ) : null}
           <div
             data-promptbox-input-region=""
@@ -3149,25 +3129,6 @@ export function PromptBoxInternal({
             </ComposerPopupHost>
           </>
 
-          {!showCompactLayout ? (
-            <>
-              <div data-promptbox-expanded-only="" inert={showVoiceActionGroup ? true : undefined}>
-                <AttachmentPreview
-                  attachments={attachments}
-                  pendingUploads={pendingUploads}
-                  attachmentProjectId={attachmentProjectId}
-                  expandedImageIndex={expandedImageIndex}
-                  onExpandedImageIndexChange={setExpandedImageIndex}
-                  onRemoveAttachment={onUpdateAttachments ? removeAttachment : undefined}
-                />
-
-                {attachmentError ? (
-                  <div className="mx-3 mb-1 mt-1 text-xs text-destructive">{attachmentError}</div>
-                ) : null}
-              </div>
-            </>
-          ) : null}
-
           <>
             <div
               data-promptbox-action-row=""
@@ -3215,9 +3176,15 @@ export function PromptBoxInternal({
                   )}
                   inert={showVoiceActionGroup ? true : undefined}
                 >
+                  <ComposerPlusMenuSlot
+                    actions={promptActions}
+                    onAttach={onAttachFiles ? () => attachmentInputRef.current?.click() : undefined}
+                    onAction={applyPromptAction}
+                  />
                   <div data-t3-composer-controls="" aria-live="polite">
-                    {executionControls}
+                    <ComposerModelControls fallback={executionControls} />
                   </div>
+                  <ComposerPermissionControl />
                   <contributions.Actions />
                 </div>
               ) : null}
@@ -3239,15 +3206,6 @@ export function PromptBoxInternal({
                       )}
                     />
                   </span>
-                  {!showCompactLayout ? (
-                    <ComposerPlusMenuSlot
-                      actions={promptActions}
-                      onAttach={
-                        onAttachFiles ? () => attachmentInputRef.current?.click() : undefined
-                      }
-                      onAction={applyPromptAction}
-                    />
-                  ) : null}
                   {compactBeforeSend}
                   {!showCompactLayout || showCompactVoiceAction ? (
                     <>
@@ -3295,7 +3253,7 @@ export function PromptBoxInternal({
                             : COARSE_POINTER_PROMPT_ICON_ACTION_BUTTON_CLASS
                         }
                       >
-                        <Icon name="Square" className="size-3.5 fill-current [&_*]:stroke-0" />
+                        <Icon name="Square" className="size-3.5 fill-current [&_path]:stroke-0" />
                       </Button>
                     ) : showVoiceAsPrimaryAction ? (
                       <VoiceInputButton

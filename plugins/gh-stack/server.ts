@@ -5,7 +5,7 @@ import { instructionFiles } from "@bb-plugins/instructions";
 // view --json for the panel, plus sync / submit / init actions.
 import { defineRpcContract, type BbPluginApi, type PluginRpcHandlers } from "@get-bb/plugin-sdk";
 import { z } from "zod";
-import { execFile } from "node:child_process";
+import { experimental_execHostFileCallback as execFile } from "@get-bb/plugin-sdk/process";
 import { existsSync } from "node:fs";
 import {
   buildChangeSet,
@@ -36,7 +36,12 @@ import { resolveWorkspaceKey } from "./lib/workspace-key";
 import {
   applyPrMetadataReads,
   evictAbsentPrMetadata,
+  githubPrStateSchema,
+  lifecycleOf,
   partitionPrMetadata,
+  rawIsMerged,
+  stackPrStateSchema,
+  VISIBLE_PR_LIFECYCLES,
   type PrMetadata,
   type PrMetadataCache,
   type PrMetadataResolution,
@@ -46,12 +51,13 @@ import {
   pruneCandidates,
   stackMergeArgs,
   stackMergeWasQueued,
+  type ActionBranch,
 } from "./lib/stack-actions";
 
 const prSchema = z.object({
   number: z.number(),
   url: z.string(),
-  state: z.string(),
+  state: stackPrStateSchema,
 });
 
 const branchSchema = z.object({
@@ -78,15 +84,16 @@ const stackSchema = z.object({
   branches: z.array(branchSchema),
 });
 
-// Wire shape after enriching each PR with title/isDraft from GitHub
-// (gh stack view --json exposes neither).
+// Wire shape after folding each gh-stack row with GitHub's read of its PR
+// (gh stack view --json exposes neither the title nor the draft flag).
 const prOutSchema = z.object({
   number: z.number(),
   url: z.string(),
-  state: z.string(),
   title: z.string().nullable(),
-  isDraft: z.boolean(),
-  // True when GitHub could not be read for this PR, so title/isDraft are a
+  // One fold of gh-stack's flags and GitHub's PR state (lifecycleOf). Merged
+  // layers never reach the wire: projectStackLayers hides them first.
+  lifecycle: z.enum(VISIBLE_PR_LIFECYCLES),
+  // True when GitHub could not be read for this PR, so title/lifecycle are a
   // previous read or a placeholder. The panel must not present such values as
   // current, and must not offer the draft toggle over them.
   metadataStale: z.boolean(),
@@ -112,8 +119,6 @@ const changeSetSchema = z.object({
 const branchOutSchema = z.object({
   name: z.string(),
   isCurrent: z.boolean(),
-  isMerged: z.boolean(),
-  isQueued: z.boolean(),
   needsRebase: z.boolean(),
   // True while tracked changes for this branch wait in a plugin auto-stash,
   // which the plugin restores on checkout.
@@ -148,7 +153,7 @@ const stackOutSchema = z.object({
 const prEnrichSchema = z.object({
   title: z.string().catch(""),
   isDraft: z.boolean().catch(false),
-  state: z.string().catch(""),
+  state: githubPrStateSchema,
 });
 
 // One row of `gh pr list --json number,title,isDraft,state`.
@@ -156,13 +161,13 @@ const prListRowSchema = z.object({
   number: z.number(),
   title: z.string().catch(""),
   isDraft: z.boolean().catch(false),
-  state: z.string().catch(""),
+  state: githubPrStateSchema,
 });
 const prListSchema = z.array(prListRowSchema);
 
 const prMutationStateSchema = z.object({
   isDraft: z.boolean(),
-  state: z.string(),
+  state: githubPrStateSchema,
   headRefName: z.string(),
 });
 
@@ -193,6 +198,9 @@ const workspaceErrorSchema = z.object({
 export type StackView = z.infer<typeof stackSchema>;
 export type StackErrorKind = z.infer<typeof errorKindSchema>;
 type StackPayload = z.infer<typeof stackPayloadSchema>;
+// One compute's answer to a waiter: the payload and the server clock it was
+// cached under, or null when it overlapped a workspace mutation (refreshStack).
+type StackRead = { payload: StackPayload; fetchedAt: number | null };
 
 const actionResultSchema = z.object({
   ok: z.boolean(),
@@ -206,6 +214,22 @@ const actionResultSchema = z.object({
 });
 
 type ActionResult = z.infer<typeof actionResultSchema>;
+
+// Result of an RPC that may have changed the workspace. `fetchedAt` is the
+// server clock once the handler has settled — past its cache invalidation —
+// so a getStack payload stamped at or after it was computed after any write
+// this call made. The panel holds its mutation controls until it sees one.
+const mutationResultSchema = actionResultSchema.extend({ fetchedAt: z.number() });
+type MutationResult = z.infer<typeof mutationResultSchema>;
+
+// Stamp a handler's result as it settles; by then its withWorkspaceMutation
+// has invalidated the caches.
+function stamped<Input>(
+  handler: (input: Input) => Promise<ActionResult>,
+): (input: Input) => Promise<MutationResult> {
+  return async (input) => ({ ...(await handler(input)), fetchedAt: Date.now() });
+}
+
 const mergeMethodSchema = z.enum(["squash", "merge", "rebase"]);
 
 // Panel settings, edited in the gear popup and stored in the plugin's kv.
@@ -283,8 +307,11 @@ export const rpcContract = defineRpcContract({
       "Read the stacked-PR view for a thread's workspace: layers, PR state, checkout, and settings. Cached; refresh forces a GitHub re-read.",
     input: z.object({ threadId: z.string(), refresh: z.boolean().optional() }).strict(),
     output: stackPayloadSchema.extend({
-      // Epoch ms of the compute that produced this payload.
-      fetchedAt: z.number(),
+      // Epoch ms of the compute that produced this payload. Null when the
+      // compute overlapped a stack operation: the payload may mix the
+      // workspace before and after it, so it verifies no write and never
+      // displaces a stamped one.
+      fetchedAt: z.number().nullable(),
     }),
   },
   setPrDraft: {
@@ -305,7 +332,7 @@ export const rpcContract = defineRpcContract({
     experimental_description:
       "Check out a visible layer of the thread's stack; refuses while the thread is running.",
     input: z.object({ threadId: z.string(), branch: z.string().min(1).max(255) }).strict(),
-    output: actionResultSchema,
+    output: mutationResultSchema,
   },
   runAction: {
     experimental_description:
@@ -316,7 +343,7 @@ export const rpcContract = defineRpcContract({
         action: z.enum(["sync", "submit", "sync-submit", "prune"]),
       })
       .strict(),
-    output: actionResultSchema,
+    output: mutationResultSchema,
   },
   mergeStack: {
     experimental_description:
@@ -330,19 +357,19 @@ export const rpcContract = defineRpcContract({
         throughPrNumber: z.number().int().positive(),
       })
       .strict(),
-    output: actionResultSchema,
+    output: mutationResultSchema,
   },
   createStack: {
     experimental_description: "Initialize a new stack on a fresh branch in the thread's workspace.",
     input: layerInputSchema,
-    output: actionResultSchema,
+    output: mutationResultSchema,
   },
   // Stack a new branch on top of the existing stack: gh stack top + add.
   addBranch: {
     experimental_description:
       "Stack a new branch on top of the thread's existing stack and check it out.",
     input: layerInputSchema,
-    output: actionResultSchema,
+    output: mutationResultSchema,
   },
   suggestStackName: {
     experimental_description:
@@ -388,7 +415,7 @@ function runCmd(
     execFile(
       command,
       args,
-      { cwd, timeout: timeoutMs, maxBuffer: 4 * 1024 * 1024 },
+      { cwd, timeout: timeoutMs, maxBuffer: 4 * 1024 * 1024, encoding: "utf8" },
       (error, stdout, stderr) => {
         const err = error as (Error & { code?: number | string; killed?: boolean }) | null;
         resolve({
@@ -792,7 +819,7 @@ function humanizeBranch(branch: string): string {
   return words ? words.charAt(0).toUpperCase() + words.slice(1) : "";
 }
 
-// Agent-facing prompts, editable in the Prompt Editor plugin.
+// Agent-facing prompts, editable in Agent Instructions → Plugin prompts.
 const files = instructionFiles(import.meta.url);
 
 function suggestNamePrompt(conventional: boolean): string {
@@ -877,7 +904,7 @@ export default async function plugin(bb: BbPluginApi) {
     }
   >();
   // One compute per thread at a time: concurrent callers share the promise.
-  const stackInflight = new Map<string, Promise<StackPayload>>();
+  const stackInflight = new Map<string, Promise<StackRead>>();
   const threadWorkspaceKeys = new Map<string, string>();
   const stackComputeWorkspaceState = new Map<string, { key: string; mutationVersion: number }>();
   const workspaceMutationVersions = new Map<string, number>();
@@ -1003,14 +1030,20 @@ export default async function plugin(bb: BbPluginApi) {
       const key = draftIntentKey(workspaceKey, branch.pr.number);
       const intent = draftIntents.get(key);
       if (!intent) return branch;
-      if (branch.pr.isDraft === intent.draft) {
+      const { lifecycle } = branch.pr;
+      // The claim is moot once the PR left the two toggleable states, and
+      // retired once GitHub agrees with it.
+      if (
+        (lifecycle !== "open" && lifecycle !== "draft") ||
+        (lifecycle === "draft") === intent.draft
+      ) {
         draftIntents.delete(key);
         return branch;
       }
       changed = true;
       return {
         ...branch,
-        pr: { ...branch.pr, isDraft: intent.draft },
+        pr: { ...branch.pr, lifecycle: intent.draft ? ("draft" as const) : ("open" as const) },
         draftReconciliationPending: true,
       };
     });
@@ -1353,8 +1386,12 @@ export default async function plugin(bb: BbPluginApi) {
   }
 
   // Recompute one thread's stack, cache it, and announce the fresh payload so
-  // every open panel refetches. Concurrent calls share one compute.
-  function refreshStack(threadId: string): Promise<StackPayload> {
+  // every open panel refetches. Concurrent calls share one compute. The stamp
+  // is null when the compute overlapped a workspace mutation: such a payload
+  // may mix the workspace before and after the write, so its waiter gets it
+  // unstamped and it never enters the shared cache — the mutation's end
+  // announces a stable refetch.
+  function refreshStack(threadId: string): Promise<StackRead> {
     const inflight = stackInflight.get(threadId);
     if (inflight) return inflight;
     const promise = (async () => {
@@ -1377,31 +1414,24 @@ export default async function plugin(bb: BbPluginApi) {
         // computeStack read the settings when it started; a save landing
         // mid-compute would otherwise be overwritten by that older copy.
         const settings = await loadSettings();
-        const stamped: StackPayload = {
+        const withSettings: StackPayload = {
           ...payload,
           settings,
           branchPrefix: settings.branchPrefix || payload.detectedBranchPrefix,
         };
-        const fetchedAt = Date.now();
         const computeState = stackComputeWorkspaceState.get(threadId);
         const stable =
           !computeState ||
           (!activeWorkspaceMutations.has(computeState.key) &&
             (workspaceMutationVersions.get(computeState.key) ?? 0) ===
               computeState.mutationVersion);
-        // A read that overlapped a mutation may contain a mixed checkout/ref
-        // snapshot. Return it to its waiter, but never let it repopulate the
-        // shared cache; mutation completion announces a stable refetch.
-        if (!stable) return stamped;
+        if (!stable) return { payload: withSettings, fetchedAt: null };
+        const fetchedAt = Date.now();
         // A background recompute is not a read: keep the old lastReadAt.
         const lastReadAt = stackCache.get(threadId)?.lastReadAt ?? 0;
-        stackCache.set(threadId, {
-          payload: stamped,
-          fetchedAt,
-          lastReadAt,
-        });
+        stackCache.set(threadId, { payload: withSettings, fetchedAt, lastReadAt });
         bb.realtime.publish("stack-updated", { threadId, fetchedAt });
-        return stamped;
+        return { payload: withSettings, fetchedAt };
       })
       .finally(() => {
         stackInflight.delete(threadId);
@@ -1500,7 +1530,6 @@ export default async function plugin(bb: BbPluginApi) {
       ? revListCount(cwd, rawStack.trunk, `origin/${rawStack.trunk}`)
       : Promise.resolve(null);
     const branches = await Promise.all(
-      // oxlint-disable-next-line oxc/no-map-spread -- copy-on-write over zod-parsed data
       rawBranches.map(async (branch, index) => {
         const previous = index === 0 ? null : rawBranches[index - 1];
         if (index > 0 && previous === undefined) {
@@ -1534,45 +1563,23 @@ export default async function plugin(bb: BbPluginApi) {
             : remotePresent === false
               ? Promise.resolve(0)
               : Promise.resolve(null);
-        if (!branch.pr) {
-          return {
-            ...branch,
-            hasStash: stashOwners?.has(branch.name) ?? false,
-            stashCount: stashCounts?.get(branch.name) ?? (stashCounts ? 0 : null),
-            pr: null,
-            diff: await diffPromise,
-            aheadOfRemote: await aheadPromise,
-            behindRemote: await behindPromise,
-          };
-        }
-        const enriched = prMetadata.get(branch.pr.number);
-        let title: string | null = null;
-        let isDraft = false;
-        let state = branch.pr.state;
-        let isMerged = branch.isMerged || branch.pr.state === "MERGED";
-        if (enriched) {
-          title = enriched.data.title;
-          isDraft = enriched.data.isDraft;
-          // Preserve gh-stack's queued state while GitHub still calls the
-          // PR open, but correct its false OPEN for closed/merged PRs.
-          if (enriched.data.state === "CLOSED" || enriched.data.state === "MERGED") {
-            state = enriched.data.state;
-            if (enriched.data.state === "MERGED") isMerged = true;
-          }
-        }
+        const github = branch.pr ? (prMetadata.get(branch.pr.number) ?? null) : null;
         return {
-          ...branch,
-          isMerged,
+          name: branch.name,
+          isCurrent: branch.isCurrent,
+          needsRebase: branch.needsRebase,
           hasStash: stashOwners?.has(branch.name) ?? false,
           stashCount: stashCounts?.get(branch.name) ?? (stashCounts ? 0 : null),
-          pr: {
-            ...branch.pr,
-            state,
-            title,
-            isDraft,
-            // No metadata at all, or values kept from an older read.
-            metadataStale: !enriched || enriched.stale,
-          },
+          pr: branch.pr
+            ? {
+                number: branch.pr.number,
+                url: branch.pr.url,
+                title: github?.data.title ?? null,
+                lifecycle: lifecycleOf(branch, branch.pr, github?.data ?? null),
+                // No metadata at all, or values kept from an older read.
+                metadataStale: !github || github.stale,
+              }
+            : null,
           diff: await diffPromise,
           aheadOfRemote: await aheadPromise,
           behindRemote: await behindPromise,
@@ -1627,23 +1634,18 @@ export default async function plugin(bb: BbPluginApi) {
       // of serving the rest of that cache window.
       const workspaceKey = threadWorkspaceKeys.get(threadId);
       if (workspaceKey) prMetadataCache.delete(workspaceKey);
-      let payload = await refreshStack(threadId);
-      let entry = stackCache.get(threadId);
+      let read = await refreshStack(threadId);
       // An explicit refresh may have joined a compute that overlapped a
-      // workspace mutation. Such payloads are deliberately not cached; wait
-      // for one stable retry instead of stamping and returning stale state.
-      if (refresh === true && !entry) {
-        payload = await refreshStack(threadId);
-        entry = stackCache.get(threadId);
-      }
+      // workspace mutation. Retry once for a stable one; if the operation is
+      // still running, the payload goes out unstamped rather than dressed as
+      // a verified snapshot.
+      if (refresh === true && read.fetchedAt === null) read = await refreshStack(threadId);
+      const entry = stackCache.get(threadId);
       if (entry) entry.lastReadAt = Date.now();
-      return {
-        ...applyDraftIntents(threadId, payload),
-        fetchedAt: entry?.fetchedAt ?? Date.now(),
-      };
+      return { ...applyDraftIntents(threadId, read.payload), fetchedAt: read.fetchedAt };
     },
 
-    async checkoutBranch({ threadId, branch }) {
+    checkoutBranch: stamped(async ({ threadId, branch }) => {
       const workspace = await resolveWorkspace(threadId);
       if (workspace.error) {
         return { ok: false, message: workspace.error.message, detail: null };
@@ -1675,7 +1677,7 @@ export default async function plugin(bb: BbPluginApi) {
             detail: null,
           };
         }
-        if (target.isMerged || target.pr?.state === "MERGED") {
+        if (rawIsMerged(target)) {
           return {
             ok: false,
             message: `${branch} is merged and no longer available in the stack panel.`,
@@ -1738,7 +1740,7 @@ export default async function plugin(bb: BbPluginApi) {
           blockedStashOids: blockedAutoStashOids,
         });
       });
-    },
+    }),
 
     async setPrDraft({ threadId, prNumber, draft }) {
       const workspace = await resolveWorkspace(threadId);
@@ -1863,7 +1865,7 @@ export default async function plugin(bb: BbPluginApi) {
       };
     },
 
-    async runAction({ threadId, action }) {
+    runAction: stamped(async ({ threadId, action }) => {
       const workspace = await resolveWorkspace(threadId);
       if (workspace.error) {
         return { ok: false, message: workspace.error.message, detail: null };
@@ -1899,10 +1901,10 @@ export default async function plugin(bb: BbPluginApi) {
             return { ok: false, message: before.error.message, detail: null };
           }
 
-          const corrected = [];
+          const corrected: ActionBranch[] = [];
           for (const branch of before.stack.branches) {
             if (!branch.pr) {
-              corrected.push(branch);
+              corrected.push({ name: branch.name, pr: null });
               continue;
             }
             const direct = await readPullRequestState(cwd, branch.pr.number);
@@ -1914,12 +1916,10 @@ export default async function plugin(bb: BbPluginApi) {
               };
             }
             corrected.push({
-              ...branch,
-              isMerged: branch.isMerged || direct.state.state === "MERGED",
+              name: branch.name,
               pr: {
-                ...branch.pr,
-                state:
-                  branch.pr.state === "MERGED" || branch.isMerged ? "MERGED" : direct.state.state,
+                number: branch.pr.number,
+                lifecycle: lifecycleOf(branch, branch.pr, direct.state),
               },
             });
           }
@@ -1974,13 +1974,11 @@ export default async function plugin(bb: BbPluginApi) {
               detail,
             };
           }
-          const active = view.stack.branches.filter(
-            (branch) =>
-              !branch.isMerged &&
-              !branch.isQueued &&
-              branch.pr?.state !== "MERGED" &&
-              branch.pr?.state !== "QUEUED",
-          );
+          const active = view.stack.branches.filter((branch) => {
+            if (!branch.pr) return true;
+            const lifecycle = lifecycleOf(branch, branch.pr, null);
+            return lifecycle !== "merged" && lifecycle !== "queued";
+          });
           const unpushed = await branchesNotAtUpstream(
             cwd,
             active.map((branch) => branch.name),
@@ -2162,9 +2160,9 @@ export default async function plugin(bb: BbPluginApi) {
                 : "Stack sync and submit verified in order.";
         return { ok: true, message, detail };
       });
-    },
+    }),
 
-    async mergeStack({ threadId, method, throughPrNumber }) {
+    mergeStack: stamped(async ({ threadId, method, throughPrNumber }) => {
       const workspace = await resolveWorkspace(threadId);
       if (workspace.error) return { ok: false, message: workspace.error.message, detail: null };
       return withWorkspaceMutation(workspace, async () => {
@@ -2174,8 +2172,8 @@ export default async function plugin(bb: BbPluginApi) {
         // GitHub is authoritative for terminal state. Preserve gh stack's
         // QUEUED state while GitHub still reports OPEN.
         const enriched = await Promise.all(
-          raw.stack.branches.map(async (branch) => {
-            if (!branch.pr) return { ...branch, pr: null };
+          raw.stack.branches.map(async (branch): Promise<ActionBranch> => {
+            if (!branch.pr) return { name: branch.name, pr: null };
             const direct = await runGh(
               [
                 "pr",
@@ -2194,17 +2192,15 @@ export default async function plugin(bb: BbPluginApi) {
             } catch {
               // Malformed direct state fails eligibility without throwing.
             }
-            if (direct.code !== 0 || !parsed) {
-              return { ...branch, pr: { ...branch.pr, isDraft: true } };
-            }
-            const state =
-              parsed.state === "CLOSED" || parsed.state === "MERGED"
-                ? parsed.state
-                : branch.pr.state;
             return {
-              ...branch,
-              isMerged: parsed.state === "MERGED",
-              pr: { ...branch.pr, state, isDraft: parsed.isDraft },
+              name: branch.name,
+              pr: {
+                number: branch.pr.number,
+                // Unreadable on GitHub: blocks the prefix without reading as
+                // merged, and without pretending to know why.
+                lifecycle:
+                  direct.code !== 0 || !parsed ? "unknown" : lifecycleOf(branch, branch.pr, parsed),
+              },
             };
           }),
         );
@@ -2213,7 +2209,7 @@ export default async function plugin(bb: BbPluginApi) {
           return {
             ok: false,
             message:
-              "No contiguous eligible merge prefix matches that request. A closed, draft, merged, missing, or unqueued PR blocks it.",
+              "No contiguous eligible merge prefix matches that request. A closed, draft, merged, missing, unreadable, unrecognized, or unqueued PR blocks it.",
             detail: null,
           };
         }
@@ -2260,7 +2256,7 @@ export default async function plugin(bb: BbPluginApi) {
             state.baseRefName === expectedBase &&
             !state.isDraft &&
             !state.mergedAt &&
-            (state.state === "OPEN" || state.state === "QUEUED");
+            state.state === "OPEN";
           if (!authorized) {
             return {
               ok: false,
@@ -2293,9 +2289,7 @@ export default async function plugin(bb: BbPluginApi) {
           };
         }
         const count = prefix.selected.length;
-        const left =
-          enriched.filter((branch) => !branch.isMerged && branch.pr?.state !== "MERGED").length -
-          count;
+        const left = enriched.filter((branch) => branch.pr?.lifecycle !== "merged").length - count;
         const rest =
           left > 0
             ? ` The ${left} layer${left === 1 ? "" : "s"} above stay open — run Sync to restack ${left === 1 ? "it" : "them"} onto ${raw.stack.trunk}.`
@@ -2320,9 +2314,9 @@ export default async function plugin(bb: BbPluginApi) {
           detail,
         };
       });
-    },
+    }),
 
-    async createStack({ threadId, name, branch: requested }) {
+    createStack: stamped(async ({ threadId, name, branch: requested }) => {
       // The panel sends the branch it previewed; deriving here is the
       // fallback for callers that only pass a name.
       const branch = requested ?? (await deriveWithSettings(threadId, name));
@@ -2368,9 +2362,9 @@ export default async function plugin(bb: BbPluginApi) {
           detail,
         };
       });
-    },
+    }),
 
-    async addBranch({ threadId, name, branch: requested }) {
+    addBranch: stamped(async ({ threadId, name, branch: requested }) => {
       const branch = requested ?? (await deriveWithSettings(threadId, name));
       if (!branch || !isBranchCandidate(branch)) {
         return {
@@ -2464,7 +2458,7 @@ export default async function plugin(bb: BbPluginApi) {
           detail,
         };
       });
-    },
+    }),
 
     async suggestStackName({ threadId }) {
       const thread = await bb.sdk.threads.get({ threadId });

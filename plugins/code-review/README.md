@@ -55,8 +55,7 @@ Agents can call `code_review_share_changes` with a committed GitButler branch
 or GitHub pull request. Its returned `::code-review` directive renders a
 compact card in the reply: changed files, line counts, review progress, and
 **Review changes** to jump to the diffs on the review page. The card updates with your review
-marks. When the shared branch moves, it warns and offers **Review latest
-changes**.
+marks and follows the branch’s current changes.
 
 ## Babysitting a pull request
 
@@ -136,7 +135,7 @@ since its commits are nowhere else. That review reads the branch with
 The prompts live in [`instructions/review-with-bb.md`](instructions/review-with-bb.md)
 and [`instructions/review-local-branch.md`](instructions/review-local-branch.md),
 which share [`instructions/review-criteria.md`](instructions/review-criteria.md),
-adapted from Codex's own review agent. The Prompt Editor plugin can edit them.
+adapted from Codex's own review agent. The Agent Instructions page can edit them under Plugin prompts.
 
 ## Requirements
 
@@ -199,4 +198,6 @@ The CLI root is `review`; existing `code_review_*` agent tools retain their name
 
 `bb review prompt --request <text>` prints the shared reviewer brief, including the playbook pointer, followed by your request. Pass multiline requests as one quoted argument and redirect stdout to a file for `bb thread spawn --prompt-file`. The command only formats the prompt; it launches no threads.
 
-The `review` skill is bundled here alongside the prompt command and playbooks. It owns the explicit Claude/Codex launch recipe, unique review titles, result handling, and child cleanup. The shared dotfiles instructions point authors to this skill at engineering handoff.
+The `request-review` skill requests one independent review, from the provider opposite the requesting thread's (Codex `gpt-6.1-sol` for Claude threads, Claude `claude-opus-5-5` otherwise; `high` reasoning, never fast), of the current local agent session’s committed work or proposal. It owns the manual launch recipe, unique review titles, result handling, and child cleanup; engineering handoffs can discover it by name.
+
+The shared `bb review prompt` command supplies the review brief for local session reviews and other callers, including Slopcop’s prepared PR checkout helper. That helper ships with the Slopcop skill; pull-request review is outside `request-review`’s scope.

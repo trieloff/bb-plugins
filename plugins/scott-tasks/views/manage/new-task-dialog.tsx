@@ -194,6 +194,7 @@ export function NewTaskDialog({
       }
       const staged = pendingFiles.filter((entry) => entry.status === "staged");
       const failed = await uploadStagedAttachments(staged, {
+        kind: "task",
         taskId: result.task.id,
       });
       if (failed.length > 0) {
@@ -272,7 +273,7 @@ export function NewTaskDialog({
                   key={entry.id}
                   entry={entry}
                   onRemove={() => removeFile(entry.id)}
-                  onRetry={entry.status === "failed" ? () => void retryUpload(entry) : undefined}
+                  onRetry={retryUpload}
                 />
               ))}
             </div>
@@ -296,6 +297,7 @@ export function NewTaskDialog({
             className="w-full bg-transparent text-base font-semibold text-foreground outline-none placeholder:text-muted-foreground"
           />
           <TasksEditor
+            markdownDocument
             variant="comment"
             value={description}
             onChange={setDescription}
@@ -303,7 +305,7 @@ export function NewTaskDialog({
             className="mt-2 min-h-16"
             onAttachFiles={stageMore}
           />
-          {pendingFiles.length > 0 ? (
+          {createdTask === null && pendingFiles.length > 0 ? (
             <div className="mt-2 flex flex-wrap gap-1.5">
               {pendingFiles.map((entry) => (
                 <AttachmentChip
@@ -311,6 +313,7 @@ export function NewTaskDialog({
                   entry={entry}
                   disabled={submitting}
                   onRemove={() => removeFile(entry.id)}
+                  onRetry={retryUpload}
                 />
               ))}
             </div>

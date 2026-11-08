@@ -196,7 +196,7 @@ function AnnotationCard({
     }, `Could not ${action} the annotation`);
 
   const isClosed = annotation.status === "resolved" || annotation.status === "dismissed";
-  const isAssigned = routing?.state === "assigned" && routing.assignedThreadId !== null;
+  const assigned = routing?.state === "assigned" ? routing : null;
 
   return (
     <div className={cn("rounded-lg border border-border bg-card p-3", isClosed && "opacity-60")}>
@@ -205,7 +205,7 @@ function AnnotationCard({
         <Pill className={statusTone[annotation.status]}>{annotation.status}</Pill>
         {routing ? (
           <Pill>
-            {routing.state === "assigned" ? `assigned: ${routing.assignedThreadId}` : routing.state}
+            {routing.state === "assigned" ? `assigned: ${routing.threadId}` : routing.state}
           </Pill>
         ) : null}
         {annotation.severity ? <Pill>{annotation.severity}</Pill> : null}
@@ -216,7 +216,7 @@ function AnnotationCard({
 
       <p className="mt-2 text-sm text-foreground">{annotation.comment}</p>
 
-      <dl className="mt-2 space-y-0.5 text-[11px] text-muted-foreground">
+      <dl className="mt-2 flex flex-col gap-0.5 text-[11px] text-muted-foreground">
         <div className="truncate">
           <dt className="inline font-medium">Selector: </dt>
           <dd className="inline font-mono">{annotation.elementPath}</dd>
@@ -242,7 +242,7 @@ function AnnotationCard({
       </dl>
 
       {annotation.thread.length > 0 ? (
-        <ul className="mt-2 space-y-1 border-l border-border pl-3">
+        <ul className="mt-2 flex flex-col gap-1 border-l border-border pl-3">
           {annotation.thread.map((message) => (
             <li key={message.id} className="text-xs">
               <span
@@ -298,16 +298,12 @@ function AnnotationCard({
         <Button size="sm" variant="ghost" disabled={isBusy} onClick={() => void mutate("delete")}>
           Delete
         </Button>
-        {routing?.assignedThreadId ? (
-          <Button
-            size="sm"
-            variant="ghost"
-            onClick={() => navigate.toThread(routing.assignedThreadId as string)}
-          >
+        {assigned ? (
+          <Button size="sm" variant="ghost" onClick={() => navigate.toThread(assigned.threadId)}>
             Open assigned thread
           </Button>
         ) : null}
-        {annotation.bb.threadId && annotation.bb.threadId !== routing?.assignedThreadId ? (
+        {annotation.bb.threadId && annotation.bb.threadId !== assigned?.threadId ? (
           <Button
             size="sm"
             variant="ghost"
@@ -316,7 +312,7 @@ function AnnotationCard({
             Open source thread
           </Button>
         ) : null}
-        {!isClosed && isAssigned ? (
+        {!isClosed && assigned ? (
           <Button
             size="sm"
             variant="ghost"
@@ -354,19 +350,19 @@ function AnnotationCard({
         <Input
           value={reply}
           placeholder={
-            isAssigned
+            assigned
               ? "Reply in the assigned thread…"
               : "Send this annotation to a thread before replying"
           }
           className="h-8 text-xs"
-          disabled={!isAssigned || isBusy}
+          disabled={!assigned || isBusy}
           onChange={(event) => setReply(event.target.value)}
         />
         <Button
           size="sm"
           variant="outline"
           type="submit"
-          disabled={!isAssigned || isBusy || reply.trim().length === 0}
+          disabled={!assigned || isBusy || reply.trim().length === 0}
         >
           Reply
         </Button>
@@ -397,7 +393,7 @@ export function AnnotationPanel() {
 
   return (
     <div className="h-full overflow-y-auto">
-      <div className="mx-auto w-full max-w-3xl space-y-4 p-4 md:p-5">
+      <div className="mx-auto flex w-full max-w-3xl flex-col gap-4 p-4 md:p-5">
         <div className="flex flex-wrap items-center gap-1.5">
           {statusFilters.map((entry) => (
             <Button
@@ -427,7 +423,7 @@ export function AnnotationPanel() {
           grouped.map(([sessionId, sessionAnnotations]) => {
             const session = sessionsById.get(sessionId);
             return (
-              <section key={sessionId} className="space-y-2">
+              <section key={sessionId} className="flex flex-col gap-2">
                 <header className="flex items-center justify-between gap-2">
                   <h2 className="truncate text-sm font-medium text-foreground">
                     {session?.route ?? sessionId}
@@ -437,7 +433,7 @@ export function AnnotationPanel() {
                     {sessionAnnotations.length === 1 ? "" : "s"}
                   </span>
                 </header>
-                <div className="space-y-2">
+                <div className="flex flex-col gap-2">
                   {sessionAnnotations.map((annotation) => (
                     <AnnotationCard
                       key={annotation.id}
@@ -497,7 +493,7 @@ export function AnnotationPanelHeader() {
 /** Rendered under the declarative settings form on the plugin's detail page. */
 export function AgentationSettingsSection() {
   return (
-    <div className="space-y-2 text-sm text-muted-foreground">
+    <div className="flex flex-col gap-2 text-sm text-muted-foreground">
       <p>
         The toolbar mounts over the whole bb app, so it can annotate the shell and any plugin
         surface. Elements drawn by a plugin are attributed to that plugin automatically.

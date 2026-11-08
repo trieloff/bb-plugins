@@ -11,7 +11,8 @@ import {
   localChanges,
   pullRequest,
 } from "./app-fixtures.ts";
-import { inboxTabRegistration } from "./registrations.ts";
+import { inboxSidebarRegistration } from "./registrations.ts";
+import { sourceTextbox } from "./markdown-editor.ts";
 
 const { fireEvent, waitFor, within } = await import("@testing-library/react");
 const { loadPluginApp, renderSlot } = await import("@get-bb/plugin-sdk/testing/app");
@@ -55,9 +56,9 @@ async function page(subPath: string, rpc: Handlers = baseRpc) {
   return renderSlot(await registration(), { subPath }, { rpc: rpc as never });
 }
 
-/** The Inbox tab in the page's right panel, reading the same URL as the page. */
+/** The Inbox in the page's left sidebar, reading the same URL as the page. */
 async function inboxTab(subPath: string, rpc: Handlers = baseRpc) {
-  return renderSlot(inboxTabRegistration(await loadApp()), { subPath }, { rpc: rpc as never });
+  return renderSlot(inboxSidebarRegistration(await loadApp()), { subPath }, { rpc: rpc as never });
 }
 
 /** Renders the Review destination's badge hook the way bb calls it: no component root of ours. */
@@ -89,32 +90,17 @@ function selectTab(tab: HTMLElement) {
   fireEvent.mouseDown(tab, { button: 0 });
 }
 
-test("registers one Review page with its Inbox tab, under the saved ids", async () => {
+test("registers one Review page with its Inbox in the left sidebar", async () => {
   const app = await loadApp();
   const panel = await registration();
   expect(panel.id).toBe("code-review");
   expect(panel.title).toBe("Review");
   expect(panel.path).toBe("code-review");
-  expect(panel.icon).toBe("GitPullRequest");
+  expect(panel.icon).toBe("code-review/plugin");
   expect(panel.fixedTabs).toBeUndefined();
-  // Saved panel layouts find the tab by panel id and tab id.
-  expect(
-    app.tabs.map(({ id, title, context, availability, layout }) => ({
-      id,
-      title,
-      context,
-      availability,
-      layout,
-    })),
-  ).toEqual([
-    {
-      id: "inbox",
-      title: "Inbox",
-      context: { kind: "nav-panel", panelId: "code-review" },
-      availability: "fixed",
-      layout: "flush",
-    },
-  ]);
+  // The Inbox lives in the left sidebar, not a right-panel tab.
+  expect(panel.experimental_sidebar).toBeTypeOf("function");
+  expect(app.tabs).toEqual([]);
 });
 
 test("the navigation badge counts pull requests still waiting for the viewer's review", async () => {
@@ -122,7 +108,7 @@ test("the navigation badge counts pull requests still waiting for the viewer's r
   // #42 and #7 wait on the viewer; #40 is reviewed already.
   expect(await slot.findByText("2|2 pull requests waiting for your review")).toBeTruthy();
   slot.lifecycle.unmount();
-  // The Inbox tab reads the badge's cached inbox instead of asking GitHub again.
+  // The Inbox sidebar reads the badge's cached inbox instead of asking GitHub again.
   const tab = await inboxTab("");
   await tab.findByText("Rate-limit the login endpoint", {}, { timeout: 5000 });
   expect(tab.rpcCalls.filter(({ method }) => method === "inbox")).toEqual([]);
@@ -171,11 +157,11 @@ test("lists what is assigned to the viewer, with a count on every tab", async ()
   slot.lifecycle.unmount();
 });
 
-test("with no pull request in the URL, the page points to the Inbox tab", async () => {
+test("with no pull request in the URL, the page points to the sidebar Inbox", async () => {
   const slot = await page("");
   expect(await slot.findByText("Select a pull request")).toBeTruthy();
   expect(
-    slot.getByText("Choose one in the Inbox tab, or paste a GitHub link at its top."),
+    slot.getByText("Choose one in the sidebar's Inbox, or paste a GitHub link at its top."),
   ).toBeTruthy();
   expect(slot.rpcCalls.map((call) => call.method)).toEqual(["status"]);
   slot.lifecycle.unmount();
@@ -226,12 +212,10 @@ const twoAccounts: Handlers = {
   }),
 };
 
-test("with several accounts, each row names its account and the inbox narrows to one", async () => {
+test("with several accounts, rows carry no account label and the inbox narrows to one", async () => {
   const slot = await inboxTab("", twoAccounts);
   await slot.findByText("Rate-limit the login endpoint");
-  expect(
-    within(slot.getByRole("button", { name: /Rate-limit/ })).getByText("As scott,"),
-  ).toBeTruthy();
+  expect(within(slot.getByRole("button", { name: /Rate-limit/ })).queryByText(/^As /)).toBeNull();
 
   fireEvent.click(slot.getByRole("button", { name: "Accounts: all" }));
   fireEvent.click(await slot.findByRole("radio", { name: "scott-work" }));
@@ -401,7 +385,7 @@ test("with one account, nothing on the page talks about accounts", async () => {
 
 test("a pasted pull request link opens at once", async () => {
   const slot = await inboxTab("");
-  const input = await slot.findByLabelText("Pull request link");
+  const input = await slot.findByLabelText("Pull request link").then(sourceTextbox);
   fireEvent.paste(input, {
     clipboardData: { getData: () => "https://github.com/acme/web/pull/7/files#diff-1" },
   });
@@ -413,7 +397,7 @@ test("a pasted pull request link opens at once", async () => {
 
 test("text that names no pull request is explained, not opened", async () => {
   const slot = await inboxTab("");
-  const input = await slot.findByLabelText("Pull request link");
+  const input = await slot.findByLabelText("Pull request link").then(sourceTextbox);
   fireEvent.change(input, { target: { value: "acme/api" } });
   fireEvent.submit(input.closest("form")!);
   expect(slot.getByRole("alert").textContent).toBe(
@@ -455,7 +439,7 @@ test("without a signed-in gh, the page says how to sign in and checks again", as
   slot.lifecycle.unmount();
 });
 
-test("without a signed-in gh, the Inbox tab defers to the page and asks for no inbox", async () => {
+test("without a signed-in gh, the Inbox sidebar defers to the page and asks for no inbox", async () => {
   const tab = await inboxTab("", {
     ...baseRpc,
     status: () => ({ ok: false, reason: "unauthenticated", message: "" }),
@@ -481,7 +465,7 @@ test("without gh at all, the page links to its installer", async () => {
   slot.lifecycle.unmount();
 });
 
-test("a pull request opens its description, checks, and diffs together, current in the Inbox tab", async () => {
+test("a pull request opens its description, checks, and diffs together, current in the Inbox sidebar", async () => {
   const slot = await page(PR_PATH);
   const tab = await inboxTab(PR_PATH);
   const heading = await slot.findByRole("heading", { level: 1 });
@@ -668,7 +652,7 @@ test("submits an approval with its summary and the drafts, then confirms it", as
     },
   });
   expect(dialog.getByText("2 draft comments will be posted with this review.")).toBeTruthy();
-  fireEvent.change(dialog.getByLabelText("Review summary"), {
+  fireEvent.change(sourceTextbox(dialog.getByLabelText("Review summary")), {
     target: { value: "  Ship it.  " },
   });
   fireEvent.click(dialog.getByRole("radio", { name: /Approve/ }));
@@ -717,7 +701,9 @@ test("a review sent just before the popover closes still clears the form and ref
         answer = () => resolve({ url: null });
       }),
   });
-  fireEvent.change(dialog.getByLabelText("Review summary"), { target: { value: "Ship it." } });
+  fireEvent.change(sourceTextbox(dialog.getByLabelText("Review summary")), {
+    target: { value: "Ship it." },
+  });
   fireEvent.click(dialog.getByRole("radio", { name: /Approve/ }));
   fireEvent.click(dialog.getByRole("button", { name: "Submit review" }));
   await dialog.findByRole("button", { name: "Submitting…" });
@@ -726,7 +712,9 @@ test("a review sent just before the popover closes still clears the form and ref
   answer();
   await waitFor(() => expect(reads.pullRequest).toBe(2));
   const reopened = await reopenSubmit(slot);
-  expect((reopened.getByLabelText("Review summary") as HTMLTextAreaElement).value).toBe("");
+  expect(
+    (sourceTextbox(reopened.getByLabelText("Review summary")) as HTMLTextAreaElement).value,
+  ).toBe("");
   expect((reopened.getByRole("radio", { name: /Comment/ }) as HTMLInputElement).checked).toBe(true);
   slot.lifecycle.unmount();
 });
@@ -744,7 +732,9 @@ test("drafts discarded just before the popover closes still clear the form and r
         answer = () => resolve({ ok: true });
       }),
   });
-  fireEvent.change(dialog.getByLabelText("Review summary"), { target: { value: "Not yet." } });
+  fireEvent.change(sourceTextbox(dialog.getByLabelText("Review summary")), {
+    target: { value: "Not yet." },
+  });
   fireEvent.click(dialog.getByRole("button", { name: "Discard drafts" }));
   fireEvent.click(dialog.getByRole("button", { name: "Discard" }));
   await dialog.findByRole("button", { name: "Discarding…" });
@@ -753,7 +743,9 @@ test("drafts discarded just before the popover closes still clear the form and r
   answer();
   await waitFor(() => expect(reads.pullRequest).toBe(2));
   const reopened = await reopenSubmit(slot);
-  expect((reopened.getByLabelText("Review summary") as HTMLTextAreaElement).value).toBe("");
+  expect(
+    (sourceTextbox(reopened.getByLabelText("Review summary")) as HTMLTextAreaElement).value,
+  ).toBe("");
   slot.lifecycle.unmount();
 });
 
@@ -768,7 +760,9 @@ test("reopened while the review is out, the form stays busy and sends it only on
       });
     },
   });
-  fireEvent.change(dialog.getByLabelText("Review summary"), { target: { value: "Ship it." } });
+  fireEvent.change(sourceTextbox(dialog.getByLabelText("Review summary")), {
+    target: { value: "Ship it." },
+  });
   fireEvent.click(dialog.getByRole("button", { name: "Submit review" }));
   await dialog.findByRole("button", { name: "Submitting…" });
   await closeSubmit(slot);
@@ -777,7 +771,10 @@ test("reopened while the review is out, the form stays busy and sends it only on
   const busy = reopened.getByRole("button", { name: "Submitting…" }) as HTMLButtonElement;
   expect(busy.disabled).toBe(true);
   fireEvent.click(busy);
-  fireEvent.keyDown(reopened.getByLabelText("Review summary"), { key: "Enter", metaKey: true });
+  fireEvent.keyDown(sourceTextbox(reopened.getByLabelText("Review summary")), {
+    key: "Enter",
+    metaKey: true,
+  });
 
   answer();
   expect(await reopened.findByText("Your review is on GitHub.")).toBeTruthy();
@@ -820,7 +817,10 @@ test("reopened while drafts are being discarded, the form stays busy and discard
   expect((reopened.getByRole("button", { name: "Keep" }) as HTMLButtonElement).disabled).toBe(true);
   fireEvent.click(busy);
   // Nor can the drafts being deleted go out in a review meanwhile.
-  fireEvent.keyDown(reopened.getByLabelText("Review summary"), { key: "Enter", metaKey: true });
+  fireEvent.keyDown(sourceTextbox(reopened.getByLabelText("Review summary")), {
+    key: "Enter",
+    metaKey: true,
+  });
 
   answer();
   await gone(() => slot.queryByRole("dialog"));
@@ -838,7 +838,9 @@ test("a review closed before the form shows it busy is still sent only once", as
       return new Promise((resolve) => answers.push(() => resolve({ url: null })));
     },
   });
-  fireEvent.change(dialog.getByLabelText("Review summary"), { target: { value: "Ship it." } });
+  fireEvent.change(sourceTextbox(dialog.getByLabelText("Review summary")), {
+    target: { value: "Ship it." },
+  });
   fireEvent.click(dialog.getByRole("button", { name: "Submit review" }));
   // Escape lands before the render that shows the review as out.
   fireEvent.keyDown(slot.getByRole("dialog", { name: "Submit review" }), { key: "Escape" });
@@ -846,7 +848,10 @@ test("a review closed before the form shows it busy is still sent only once", as
 
   const reopened = await reopenSubmit(slot);
   fireEvent.click(reopened.getByRole("button", { name: /^Submit/ }));
-  fireEvent.keyDown(reopened.getByLabelText("Review summary"), { key: "Enter", metaKey: true });
+  fireEvent.keyDown(sourceTextbox(reopened.getByLabelText("Review summary")), {
+    key: "Enter",
+    metaKey: true,
+  });
   await waitFor(() =>
     expect(reopened.getByRole("button", { name: "Submitting…" }).hasAttribute("disabled")).toBe(
       true,
@@ -879,7 +884,7 @@ test("a page opened again while the review is out shows it busy and does not sen
     },
   };
   const first = await openSubmit(pullRequest, rpc);
-  fireEvent.change(first.dialog.getByLabelText("Review summary"), {
+  fireEvent.change(sourceTextbox(first.dialog.getByLabelText("Review summary")), {
     target: { value: "Ship it." },
   });
   fireEvent.click(first.dialog.getByRole("button", { name: "Submit review" }));
@@ -889,7 +894,10 @@ test("a page opened again while the review is out shows it busy and does not sen
   const busy = dialog.getByRole("button", { name: "Submitting…" }) as HTMLButtonElement;
   expect(busy.disabled).toBe(true);
   // The drafts alone are enough to send, so only the request that is out holds this back.
-  fireEvent.keyDown(dialog.getByLabelText("Review summary"), { key: "Enter", metaKey: true });
+  fireEvent.keyDown(sourceTextbox(dialog.getByLabelText("Review summary")), {
+    key: "Enter",
+    metaKey: true,
+  });
 
   answer();
   await dialog.findByRole("button", { name: "Submit review" });
@@ -914,7 +922,9 @@ test("the pull request opened under another casing of its URL does not send the 
   const first = await page(PR_PATH, rpc);
   fireEvent.click(await first.findByRole("button", { name: /^Submit review/ }));
   const firstDialog = within(await first.findByRole("dialog", { name: "Submit review" }));
-  fireEvent.change(firstDialog.getByLabelText("Review summary"), { target: { value: "Ship it." } });
+  fireEvent.change(sourceTextbox(firstDialog.getByLabelText("Review summary")), {
+    target: { value: "Ship it." },
+  });
   fireEvent.click(firstDialog.getByRole("button", { name: "Submit review" }));
   await firstDialog.findByRole("button", { name: "Submitting…" });
   first.lifecycle.unmount();
@@ -922,7 +932,10 @@ test("the pull request opened under another casing of its URL does not send the 
   const slot = await page("ACME/API/pull/42", rpc);
   fireEvent.click(await slot.findByRole("button", { name: /^Submit review/ }));
   const dialog = within(await slot.findByRole("dialog", { name: "Submit review" }));
-  fireEvent.keyDown(dialog.getByLabelText("Review summary"), { key: "Enter", metaKey: true });
+  fireEvent.keyDown(sourceTextbox(dialog.getByLabelText("Review summary")), {
+    key: "Enter",
+    metaKey: true,
+  });
   fireEvent.click(dialog.getByRole("button", { name: /^Submit/ }));
 
   answer();
@@ -948,7 +961,7 @@ test("a review refused after the page was opened again shows the refusal there",
       }),
   };
   const first = await openSubmit(pullRequest, rpc);
-  fireEvent.change(first.dialog.getByLabelText("Review summary"), {
+  fireEvent.change(sourceTextbox(first.dialog.getByLabelText("Review summary")), {
     target: { value: "Ship it." },
   });
   fireEvent.click(first.dialog.getByRole("button", { name: "Submit review" }));
@@ -956,12 +969,16 @@ test("a review refused after the page was opened again shows the refusal there",
   first.slot.lifecycle.unmount();
 
   const { slot, dialog } = await openSubmit(pullRequest, rpc);
-  const body = dialog.getByLabelText("Review summary") as HTMLTextAreaElement;
-  fireEvent.change(body, { target: { value: "Needs work" } });
+  // The summary cannot change while the review it was sent with is out.
+  const body = sourceTextbox(dialog.getByLabelText("Review summary")) as HTMLTextAreaElement;
+  expect(body.readOnly).toBe(true);
   refuse();
   expect((await dialog.findByRole("alert")).textContent).toBe(
     "GitHub did not take the reviewReview cannot be submitted on a stale commit.",
   );
+  // The refused summary stays, open to edits again.
+  expect(body.value).toBe("Ship it.");
+  fireEvent.change(body, { target: { value: "Needs work" } });
   expect(body.value).toBe("Needs work");
   const submit = dialog.getByRole("button", { name: "Submit review" }) as HTMLButtonElement;
   expect(submit.disabled).toBe(false);
@@ -970,9 +987,9 @@ test("a review refused after the page was opened again shows the refusal there",
   await closeSubmit(slot);
   const reopened = await reopenSubmit(slot);
   expect(reopened.queryByRole("alert")).toBeNull();
-  expect((reopened.getByLabelText("Review summary") as HTMLTextAreaElement).value).toBe(
-    "Needs work",
-  );
+  expect(
+    (sourceTextbox(reopened.getByLabelText("Review summary")) as HTMLTextAreaElement).value,
+  ).toBe("Needs work");
   slot.lifecycle.unmount();
 });
 
@@ -984,7 +1001,9 @@ test("a refusal that lands as the popover closes is kept for the next opening", 
         refuse = () => reject(new Error("Review cannot be submitted on a stale commit."));
       }),
   });
-  fireEvent.change(dialog.getByLabelText("Review summary"), { target: { value: "Ship it." } });
+  fireEvent.change(sourceTextbox(dialog.getByLabelText("Review summary")), {
+    target: { value: "Ship it." },
+  });
   fireEvent.click(dialog.getByRole("button", { name: "Submit review" }));
   await dialog.findByRole("button", { name: "Submitting…" });
 
@@ -1017,19 +1036,25 @@ test("a discard refused after the page was opened again shows the refusal there"
       }),
   };
   const first = await openSubmit(pullRequest, rpc);
+  fireEvent.change(sourceTextbox(first.dialog.getByLabelText("Review summary")), {
+    target: { value: "Needs work" },
+  });
   fireEvent.click(first.dialog.getByRole("button", { name: "Discard drafts" }));
   fireEvent.click(first.dialog.getByRole("button", { name: "Discard" }));
   await first.dialog.findByRole("button", { name: "Discarding…" });
   first.slot.lifecycle.unmount();
 
   const { slot, dialog } = await openSubmit(pullRequest, rpc);
-  const body = dialog.getByLabelText("Review summary") as HTMLTextAreaElement;
-  fireEvent.change(body, { target: { value: "Needs work" } });
+  // The summary cannot change while the discard is out.
+  const body = sourceTextbox(dialog.getByLabelText("Review summary")) as HTMLTextAreaElement;
+  expect(body.readOnly).toBe(true);
   refuse();
   expect((await dialog.findByRole("alert")).textContent).toBe(
     "Pending review was already submitted.",
   );
+  // A refused discard keeps the summary that a finished one would clear.
   expect(body.value).toBe("Needs work");
+  expect(body.readOnly).toBe(false);
 
   // Keep dismisses the refusal, so the next confirmation starts clean.
   fireEvent.click(dialog.getByRole("button", { name: "Keep" }));
@@ -1093,7 +1118,9 @@ test("a comment with no text and no drafts cannot be sent", async () => {
   // No pending review means nothing to discard.
   expect(dialog.queryByRole("button", { name: "Discard drafts" })).toBeNull();
 
-  fireEvent.change(dialog.getByLabelText("Review summary"), { target: { value: "Thoughts" } });
+  fireEvent.change(sourceTextbox(dialog.getByLabelText("Review summary")), {
+    target: { value: "Thoughts" },
+  });
   expect(submit.disabled).toBe(false);
   slot.lifecycle.unmount();
 });
@@ -1104,7 +1131,7 @@ test("GitHub's refusal is shown in the form, which keeps the text", async () => 
       throw new Error("Review cannot be submitted on a stale commit.");
     },
   });
-  const body = dialog.getByLabelText("Review summary") as HTMLTextAreaElement;
+  const body = sourceTextbox(dialog.getByLabelText("Review summary")) as HTMLTextAreaElement;
   fireEvent.change(body, { target: { value: "Needs work" } });
   fireEvent.click(dialog.getByRole("button", { name: "Submit review" }));
   expect((await dialog.findByRole("alert")).textContent).toBe(
@@ -1116,9 +1143,9 @@ test("GitHub's refusal is shown in the form, which keeps the text", async () => 
   await closeSubmit(slot);
   const reopened = await reopenSubmit(slot);
   expect(reopened.queryByRole("alert")).toBeNull();
-  expect((reopened.getByLabelText("Review summary") as HTMLTextAreaElement).value).toBe(
-    "Needs work",
-  );
+  expect(
+    (sourceTextbox(reopened.getByLabelText("Review summary")) as HTMLTextAreaElement).value,
+  ).toBe("Needs work");
   slot.lifecycle.unmount();
 });
 

@@ -203,9 +203,15 @@ Syntax rules may never borrow these for non-feedback meaning:
   fences are source code and keep 1.5.
 - The plugin setting is authoritative. Every open bb client watches it and
   updates without a plugin reload.
-- On compact layouts, composer placeholder text uses regular weight 400. The
-  host's light 300 placeholder loses too much stroke weight in SF Pro at mobile
-  scale.
+- Composer placeholder text is hidden at every width. Accessible editor labels
+  remain available, and the touch editor stays at 16px to avoid iOS focus zoom.
+
+- The composer environment selector shows a computer for providers that declare
+  the folder icon, including project checkout and personal workspace. This
+  approved CSS override depends on the host's `Environment` button label,
+  shrinkable-control attribute and `Folder` SVG marker. It preserves sizing and
+  picker behavior. Folder icons outside this trigger, other provider glyphs,
+  loading indicators and the dropdown chevron retain their artwork.
 
 ### Notifications
 
@@ -385,6 +391,12 @@ transfer to these surfaces.
 
 ## bb adapter
 
+Monaco YAML keys use `type.yaml` in green and boolean/null literals use
+`keyword.yaml` in purple, matching the source theme's YAML and constant rules.
+`comment.yaml` uses the opaque composite of `text.comment60` over the content
+ground (`#7C7865`), because older BB Monaco adapters discard token alpha.
+The generic TextMate `comment` rule retains its alpha for other viewers.
+
 The bb Monokai plugin is another adapter for this contract. This local snapshot
 keeps its palette policy available without an editor-theme checkout. Updates
 to the upstream contract require an explicit copy and review here. bb names
@@ -436,6 +448,9 @@ and composes its surfaces differently, so the adapter maps the shared roles as f
 - Both outer sidebar edges use the shared 12% ink edge. The right resize
   divider owns that edge while active, so a panel border cannot stack beneath
   it and brighten the result.
+- Desktop framed sidebar cards and the main-pane outline use 0.5 CSS px
+  strokes, retaining their existing edge colors and open sides. The title-bar
+  continuation uses the same width. Unframed layouts keep the host widths.
 - bb's native `--primary` name maps to the shared accent `#88C0D0`, not to the
   primary-button fill. Links, mentions, file accents, and search matches use
   it; component selectors map filled buttons to their neutral control roles.

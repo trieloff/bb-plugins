@@ -2,11 +2,27 @@ import { proposalSchema, type Proposal } from "./proposals.js";
 import { createHash } from "node:crypto";
 import os from "node:os";
 import path from "node:path";
-import { isRecord, parseMarkdownDocument } from "./markdown-document.js";
+import { makePluginRuntime } from "@bb-plugins/effect-bridge";
+import { isRecord, parseMarkdownDocument } from "@bb-plugins/markdown-editor/markdown-document";
+import {
+  Cache,
+  Context,
+  Effect,
+  Exit,
+  Fiber,
+  FiberMap,
+  FiberSet,
+  Layer,
+  Queue,
+  RcMap,
+  Result,
+  Schedule,
+  Semaphore,
+} from "effect";
 import { DOCS_PATH_LIST_LIMIT, docsHostContract, docsHostSignals } from "./host-contract.js";
 import { isExcludedDocsPath } from "./path-policy.js";
 import {
-  defineRpcContract,
+  experimental_PluginRpcRefusal,
   PluginCliError,
   cliCommand,
   defineCli,
@@ -16,6 +32,23 @@ import {
   type PluginRpcHandlers,
 } from "@get-bb/plugin-sdk";
 import { z } from "zod";
+import {
+  VAULTS_TAG,
+  docsRpcContract,
+  documentTag,
+  errorMessage,
+  openedFileTag,
+  pathTags,
+  requireString,
+  syncScopeSchema,
+  syncSnapshotEntrySchema,
+  syncStateEntrySchema,
+  treeTag,
+  vaultPathSchema,
+  vaultTag,
+  type OpenerSource,
+  type Vault,
+} from "./contract.js";
 
 const DEFAULT_DIR = "~/Notes";
 const PREVIEW_LENGTH = 100;
@@ -24,6 +57,7 @@ const MAX_ATTACHMENT_BYTES = 20 * 1024 * 1024;
 const SYNC_STATE_FILE = ".bb-docs-state.json";
 const SYNC_STATE_VERSION = 1;
 const MENTION_SUMMARY_TTL_MS = 10_000;
+const PREVIEW_RENEW_BEFORE_MS = 2 * 60_000;
 // bb drops a mention provider after 2 s; answer with the vaults ready by then.
 const MENTION_VAULT_WAIT_MS = 1_500;
 const SUMMARY_READ_CONCURRENCY = 8;
@@ -117,101 +151,6 @@ interface ResolvedOpenerFile {
   hostId: string;
 }
 
-const vaultIdSchema = z.string().min(1).optional();
-const vaultSchema = z
-  .object({
-    id: z.string().min(1),
-    name: z.string().min(1),
-    hostId: z.string().min(1).nullable(),
-    rootPath: z.string().min(1),
-  })
-  .strict();
-// A refinement rather than a transform: discoverable RPC publishes output
-// schemas as JSON Schema, which cannot represent transforms. requireVaultPath
-// rejects every input that normalization would rewrite, and every handler
-// re-validates its paths, so validating without rewriting is equivalent.
-const vaultPathSchema = z.string().superRefine((value, context) => {
-  try {
-    requireVaultPath(value);
-  } catch (error) {
-    context.addIssue({
-      code: "custom",
-      message: errorMessage(error),
-    });
-  }
-});
-const vaultDirectorySchema = z.union([z.literal(""), vaultPathSchema]).optional();
-const openerSourceSchema = z
-  .object({
-    kind: z.enum(["workspace", "host", "thread-storage"]),
-    threadId: z.string().nullable(),
-    environmentId: z.string().nullable(),
-    projectId: z.string().nullable(),
-    experimental_hostId: z.string().min(1).optional(),
-  })
-  .strict();
-const fileReadSchema = z
-  .object({
-    path: z.string(),
-    content: z.string(),
-    contentEncoding: z.enum(["base64", "utf8"]),
-    mimeType: z.string().optional(),
-    sizeBytes: z.number().int().nonnegative(),
-    modifiedAtMs: z.number().nonnegative().optional(),
-    sha256: z.string(),
-  })
-  .strict();
-const fileWriteSchema = z.discriminatedUnion("outcome", [
-  z
-    .object({
-      outcome: z.literal("written"),
-      sha256: z.string(),
-      sizeBytes: z.number().int().nonnegative(),
-    })
-    .strict(),
-  z
-    .object({
-      outcome: z.literal("conflict"),
-      currentSha256: z.string().nullable(),
-    })
-    .strict(),
-]);
-const previewSchema = z
-  .object({
-    baseUrl: z.string().min(1),
-    expiresAtMs: z.number().nonnegative(),
-  })
-  .strict();
-const hostSchema = z
-  .object({
-    id: z.string().min(1),
-    name: z.string().min(1),
-    status: z.enum(["connected", "disconnected"]),
-    maxPermissionMode: z.enum(["full", "auto", "accept-edits"]),
-    lastSeenAt: z.number().nullable(),
-    lastRejectedProtocolVersion: z.number().int().positive().nullable(),
-    createdAt: z.number(),
-    updatedAt: z.number(),
-  })
-  .strip();
-const pathResultSchema = z.object({ path: z.string().min(1) }).strict();
-const okResultSchema = z.object({ ok: z.literal(true) }).strict();
-const syncScopeSchema = z.discriminatedUnion("kind", [
-  z.object({ kind: z.literal("all") }).strict(),
-  z.object({ kind: z.literal("file"), path: vaultPathSchema }).strict(),
-  z.object({ kind: z.literal("folder"), path: vaultPathSchema }).strict(),
-]);
-const syncStateEntrySchema = z
-  .object({
-    remotePath: vaultPathSchema,
-    localPath: vaultPathSchema,
-    sha256: z.string().min(1),
-    sizeBytes: z.number().int().nonnegative(),
-    contentEncoding: z.enum(["base64", "utf8"]),
-    mimeType: z.string().nullable(),
-    modifiedAtMs: z.number().nonnegative().nullable(),
-  })
-  .strict();
 const syncStateSchema = z
   .object({
     schemaVersion: z.literal(SYNC_STATE_VERSION),
@@ -222,324 +161,14 @@ const syncStateSchema = z
     directories: z.array(vaultPathSchema).max(MAX_TREE_ENTRIES),
   })
   .strict();
-const syncSnapshotEntrySchema = syncStateEntrySchema.extend({
-  content: z.string(),
-});
-const syncWriteSchema = z
-  .object({
-    path: vaultPathSchema,
-    content: z.string(),
-    contentEncoding: z.enum(["base64", "utf8"]),
-    expectedSha256: z.string().nullable(),
-  })
-  .strict();
-const syncDeleteSchema = z
-  .object({ path: vaultPathSchema, expectedSha256: z.string().min(1) })
-  .strict();
-
-type Vault = z.infer<typeof vaultSchema>;
 type SyncScope = z.infer<typeof syncScopeSchema>;
 type SyncStateEntry = z.infer<typeof syncStateEntrySchema>;
 type SyncState = z.infer<typeof syncStateSchema>;
 type SyncFile = z.infer<typeof syncSnapshotEntrySchema>;
-type OpenerSource = z.infer<typeof openerSourceSchema>;
-
-export const docsRpcContract = defineRpcContract({
-  readProposal: {
-    experimental_description:
-      "Read the pending or last resolved proposal for a note, with its version.",
-    input: z.object({ vaultId: vaultIdSchema, path: vaultPathSchema }).strict(),
-    output: proposalSchema.nullable(),
-  },
-  proposeNote: {
-    experimental_description:
-      "Propose a complete Markdown revision of a note without changing the file.",
-    input: z
-      .object({
-        vaultId: vaultIdSchema,
-        path: vaultPathSchema,
-        content: z.string(),
-        expectedSha256: z.string().min(1),
-        expectedVersion: z.number().int().positive().nullable(),
-      })
-      .strict(),
-    output: proposalSchema,
-  },
-  updateProposal: {
-    experimental_description: "Edit the candidate of a pending proposal, guarded by its version.",
-    input: z
-      .object({
-        vaultId: vaultIdSchema,
-        path: vaultPathSchema,
-        content: z.string(),
-        expectedVersion: z.number().int().positive(),
-      })
-      .strict(),
-    output: proposalSchema,
-  },
-  resolveProposal: {
-    experimental_description:
-      "Accept, reject, undo, or redo a note proposal, guarded by its version.",
-    input: z
-      .object({
-        vaultId: vaultIdSchema,
-        path: vaultPathSchema,
-        action: z.enum(["accept", "reject", "undo", "redo"]),
-        expectedVersion: z.number().int().positive(),
-      })
-      .strict(),
-    output: proposalSchema,
-  },
-  syncSnapshot: {
-    experimental_description:
-      "Snapshot a vault, folder, or file with content hashes for optimistic sync.",
-    input: z.object({ vaultId: vaultIdSchema, scope: syncScopeSchema }).strict(),
-    output: z
-      .object({
-        vault: vaultSchema,
-        scope: syncScopeSchema,
-        files: z.array(syncSnapshotEntrySchema),
-        directories: z.array(vaultPathSchema),
-      })
-      .strict(),
-  },
-  syncApply: {
-    experimental_description:
-      "Apply writes, deletes, and folder changes to a vault with sha256 conflict checks.",
-    input: z
-      .object({
-        vaultId: vaultIdSchema,
-        writes: z.array(syncWriteSchema).max(MAX_TREE_ENTRIES),
-        deletes: z.array(syncDeleteSchema).max(MAX_TREE_ENTRIES),
-        directories: z.array(vaultPathSchema).max(MAX_TREE_ENTRIES),
-        deleteDirectories: z.array(vaultPathSchema).max(MAX_TREE_ENTRIES),
-        dryRun: z.boolean(),
-      })
-      .strict(),
-    output: z
-      .object({
-        outcome: z.enum(["applied", "conflict", "partial"]),
-        written: z.array(syncStateEntrySchema),
-        deleted: z.array(vaultPathSchema),
-        createdDirectories: z.array(vaultPathSchema),
-        deletedDirectories: z.array(vaultPathSchema),
-        conflicts: z.array(
-          z
-            .object({
-              path: vaultPathSchema,
-              expectedSha256: z.string().nullable(),
-              currentSha256: z.string().nullable(),
-            })
-            .strict(),
-        ),
-        errors: z.array(z.object({ path: z.string(), message: z.string() }).strict()),
-      })
-      .strict(),
-  },
-  listNotes: {
-    experimental_description: "List vaults, hosts, and the notes and folders of one vault.",
-    input: z.object({ vaultId: vaultIdSchema }).strict(),
-    output: z
-      .object({
-        vaults: z.array(vaultSchema),
-        vault: vaultSchema,
-        hosts: z.array(hostSchema),
-        entries: z.array(
-          z
-            .object({
-              kind: z.enum(["file", "directory"]),
-              path: z.string(),
-            })
-            .strict(),
-        ),
-        entryOrder: z.array(z.string()),
-        notes: z.array(
-          z
-            .object({
-              path: z.string(),
-              title: z.string(),
-              preview: z.string(),
-              modifiedAtMs: z.number().nonnegative(),
-            })
-            .strict(),
-        ),
-        truncated: z.boolean(),
-        error: z.string().nullable(),
-      })
-      .strict(),
-  },
-  readNote: {
-    experimental_description: "Read one file from a vault with its sha256.",
-    input: z.object({ vaultId: vaultIdSchema, path: vaultPathSchema }).strict(),
-    output: fileReadSchema,
-  },
-  saveNote: {
-    experimental_description:
-      "Write one file to a vault, optionally guarded by an expected sha256.",
-    input: z
-      .object({
-        vaultId: vaultIdSchema,
-        path: vaultPathSchema,
-        content: z.string(),
-        expectedSha256: z.string().nullable().optional(),
-      })
-      .strict(),
-    output: fileWriteSchema,
-  },
-  createNote: {
-    experimental_description: "Create a new Markdown note in a vault folder.",
-    input: z
-      .object({
-        vaultId: vaultIdSchema,
-        parent: vaultDirectorySchema,
-        name: z.string().optional(),
-        content: z.string().optional(),
-      })
-      .strict(),
-    output: pathResultSchema,
-  },
-  deletePath: {
-    experimental_description: "Delete a file or folder from a vault.",
-    input: z
-      .object({
-        vaultId: vaultIdSchema,
-        path: vaultPathSchema,
-        recursive: z.boolean().optional(),
-      })
-      .strict(),
-    output: okResultSchema,
-  },
-  createFolder: {
-    experimental_description: "Create a folder in a vault.",
-    input: z.object({ vaultId: vaultIdSchema, path: vaultPathSchema }).strict(),
-    output: pathResultSchema,
-  },
-  reorderFiles: {
-    experimental_description: "Persist the display order of entries in a vault folder.",
-    input: z
-      .object({
-        vaultId: vaultIdSchema,
-        parent: vaultDirectorySchema,
-        paths: z.array(vaultPathSchema),
-      })
-      .strict(),
-    output: z.object({ paths: z.array(vaultPathSchema) }).strict(),
-  },
-  movePath: {
-    experimental_description: "Move or rename a file or folder within a vault.",
-    input: z
-      .object({
-        vaultId: vaultIdSchema,
-        from: vaultPathSchema,
-        to: vaultPathSchema,
-      })
-      .strict(),
-    output: pathResultSchema,
-  },
-  renameToTitle: {
-    experimental_description: "Rename a note file to match its Markdown title.",
-    input: z.object({ vaultId: vaultIdSchema, path: vaultPathSchema }).strict(),
-    output: pathResultSchema,
-  },
-  createVault: {
-    experimental_description: "Register a vault rooted at a host directory.",
-    input: z
-      .object({
-        name: z.string().min(1),
-        rootPath: z.string().min(1),
-        hostId: z.string().min(1).optional(),
-      })
-      .strict(),
-    output: vaultSchema,
-  },
-  setVaultHost: {
-    experimental_description:
-      "Bind a vault to the connected host that holds its folder, keeping its proposals and order.",
-    input: z.object({ vaultId: z.string().min(1), hostId: z.string().min(1) }).strict(),
-    output: vaultSchema,
-  },
-  removeVault: {
-    experimental_description: "Unregister a vault configuration.",
-    input: z.object({ vaultId: z.string().min(1) }).strict(),
-    output: okResultSchema,
-  },
-  uploadAttachment: {
-    experimental_description:
-      "Store an attachment beside a note and return its Markdown link path.",
-    input: z
-      .object({
-        vaultId: vaultIdSchema,
-        notePath: vaultPathSchema,
-        content: z.string().min(1),
-        name: z.string().min(1),
-      })
-      .strict(),
-    output: z
-      .object({
-        path: z.string().min(1),
-        markdownPath: z.string().min(1),
-        result: fileWriteSchema,
-      })
-      .strict(),
-  },
-  preparePreview: {
-    experimental_description: "Prepare a short-lived preview base URL for a vault file.",
-    input: z.object({ vaultId: vaultIdSchema, path: vaultPathSchema }).strict(),
-    output: previewSchema,
-  },
-  openFile: {
-    experimental_description: "Open a workspace, host, or thread-storage file with a preview URL.",
-    input: z.object({ source: openerSourceSchema, path: z.string().min(1) }).strict(),
-    output: z
-      .object({
-        file: fileReadSchema,
-        preview: previewSchema,
-        previewPath: z.string(),
-        hostId: z.string().min(1),
-      })
-      .strict(),
-  },
-  watchOpenedFile: {
-    experimental_description:
-      "Watch an opened workspace, host, or thread-storage file on its host and return its sha256. Renew within renewWithinMs; changes arrive on the opened-file-changed realtime channel.",
-    input: z.object({ source: openerSourceSchema, path: z.string().min(1) }).strict(),
-    output: z
-      .object({
-        watchId: z.string().min(1),
-        sha256: z.string().nullable(),
-        renewWithinMs: z.number().int().positive(),
-      })
-      .strict(),
-  },
-  saveOpenedFile: {
-    experimental_description:
-      "Save a workspace, host, or thread-storage file with an optional expected sha256.",
-    input: z
-      .object({
-        source: openerSourceSchema,
-        path: z.string().min(1),
-        content: z.string(),
-        expectedSha256: z.string().nullable().optional(),
-      })
-      .strict(),
-    output: fileWriteSchema,
-  },
-});
-
-function errorMessage(error: unknown): string {
-  return error instanceof Error ? error.message : String(error);
-}
 
 function requireRecord(value: unknown): Record<string, unknown> {
   if (!isRecord(value)) throw new Error("Expected an object");
   return value;
-}
-
-function requireString(value: unknown, field: string): string {
-  if (typeof value !== "string" || value.trim().length === 0) {
-    throw new Error(`"${field}" must be a non-empty string`);
-  }
-  return value.trim();
 }
 
 function optionalString(value: unknown): string | undefined {
@@ -706,26 +335,84 @@ function parseVaultRow(value: unknown): Vault {
   };
 }
 
-function waitForDelay(ms: number, signal: AbortSignal): Promise<void> {
-  if (signal.aborted) return Promise.resolve();
-  return new Promise((resolve) => {
-    const finish = () => {
-      clearTimeout(timer);
-      signal.removeEventListener("abort", finish);
-      resolve();
-    };
-    const timer = setTimeout(finish, ms);
-    signal.addEventListener("abort", finish, { once: true });
-  });
-}
-
 /** How long a host keeps watching an opened file without a renewal. */
 const OPENED_FILE_LEASE_MS = 180_000;
 
 /** How long after a save the host watcher's report of it counts as its echo. */
 const OWN_WRITE_ECHO_MS = 10_000;
 
+/**
+ * How often watch-vaults checks its watches. A poll waits the same time for
+ * an arming call before it moves on, so a slow machine holds up only its own
+ * vaults.
+ */
+const VAULT_POLL_MS = 10_000;
+const VAULT_ARM_CONCURRENCY = 4;
+
+/** An opened file's failed renewal retries after 1 s, doubling to at most 30 s. */
+const openedFileRetryMs = (failures: number) => Math.min(30_000, 1_000 * 2 ** failures);
+
+type PreviewTarget = { hostId: string; rootPath: string };
+type PreviewLease = { baseUrl: string; expiresAtMs: number };
+
+/** Loads and locks that outlive any one caller, owned by the plugin's runtime. */
+class DocsShared extends Context.Service<
+  DocsShared,
+  {
+    /** Awaits shared loads for callers, so a caller that leaves does not cancel one. */
+    readonly background: FiberSet.FiberSet<unknown, unknown>;
+    /** One operation at a time per vault; a lock lives while it has users. */
+    readonly vaultLocks: RcMap.RcMap<string, Semaphore.Semaphore>;
+    /** Note summaries for mentions, keyed by the whole vault so a rebound one starts over. */
+    readonly mentionSummaries: Cache.Cache<Vault, NoteSummary[], unknown>;
+    /** One preview lease per host folder, kept until it nears expiry. */
+    readonly previewLeases: Cache.Cache<PreviewTarget, PreviewLease, unknown>;
+  }
+>()("scott-docs/DocsShared") {}
+
 export default async function plugin(bb: BbPluginApi) {
+  const runtime = await makePluginRuntime(
+    bb,
+    Layer.effect(
+      DocsShared,
+      Effect.gen(function* () {
+        return DocsShared.of({
+          background: yield* FiberSet.make(),
+          vaultLocks: yield* RcMap.make({ lookup: (_vaultId: string) => Semaphore.make(1) }),
+          // A scan owns its deadline; a failed one is not kept.
+          mentionSummaries: yield* Cache.makeWith(
+            (vault: Vault) => listNoteSummaries(vault).pipe(Effect.timeout(MENTION_SUMMARY_TTL_MS)),
+            {
+              capacity: Number.POSITIVE_INFINITY,
+              timeToLive: (exit) => (Exit.isSuccess(exit) ? MENTION_SUMMARY_TTL_MS : 0),
+            },
+          ),
+          previewLeases: yield* Cache.makeWith(
+            (target: PreviewTarget) =>
+              Effect.tryPromise({
+                try: () => bb.sdk.files.createPreview(target),
+                catch: (error) => error,
+              }),
+            {
+              capacity: Number.POSITIVE_INFINITY,
+              timeToLive: (exit) =>
+                Exit.isSuccess(exit)
+                  ? Math.max(0, exit.value.expiresAtMs - PREVIEW_RENEW_BEFORE_MS - Date.now())
+                  : 0,
+            },
+          ),
+        });
+      }),
+    ),
+  );
+  const { background, vaultLocks, mentionSummaries, previewLeases } = await runtime.run(DocsShared);
+
+  // Waits for a shared load from a fiber the plugin owns: a caller that stops
+  // waiting, such as a search past its wait or a closed page, leaves the load
+  // running for the next caller. Unloading the plugin stops it.
+  const awaitShared = <A, E>(load: Effect.Effect<A, E>) =>
+    Effect.flatMap(FiberSet.run(background, load), Fiber.join);
+
   const hostFiles = bb.hosts.experimental_client({
     contract: docsHostContract,
     experimental_signals: docsHostSignals,
@@ -734,17 +421,37 @@ export default async function plugin(bb: BbPluginApi) {
   // Opened files outside every vault, by watch id, with the host watching
   // each. A page renews its watch while it shows the file; a change, or the
   // loss of every watch on a restarted worker, reaches it as a realtime event.
+  type OpenedFileReader = {
+    tag: string;
+    sha256: string | null | undefined;
+    revision: number;
+    wake(): void;
+  };
+  const openedFileReaders = new Map<string, Set<OpenedFileReader>>();
   const openedFileWatches = new Map<string, string>();
   const offFileSignal = hostFiles.experimental_onSignal("fileChanged", ({ hostId, payload }) => {
     if (openedFileWatches.get(payload.watchId) !== hostId) return;
     bb.realtime.publish("opened-file-changed", payload);
+    const tags: string[] = [];
+    for (const reader of openedFileReaders.get(payload.watchId) ?? []) {
+      if (payload.sha256 === null || reader.sha256 !== payload.sha256) tags.push(reader.tag);
+      reader.sha256 = payload.sha256;
+      reader.revision += 1;
+    }
+    invalidate(tags);
   });
   const offFileExit = hostFiles.experimental_onWorkerExit(({ hostId }) => {
     for (const [watchId, watchHostId] of openedFileWatches) {
       if (watchHostId !== hostId) continue;
       openedFileWatches.delete(watchId);
-      // No hash: the page renews at once, which re-arms and compares.
+      for (const reader of openedFileReaders.get(watchId) ?? []) {
+        reader.sha256 = undefined;
+        reader.revision += 1;
+        reader.wake();
+      }
+      // Wake live readers so the restarted host re-arms immediately.
       bb.realtime.publish("opened-file-changed", { watchId });
+      invalidate([...(openedFileReaders.get(watchId) ?? [])].map((reader) => reader.tag));
     }
   });
   bb.onDispose(() => {
@@ -815,6 +522,7 @@ export default async function plugin(bb: BbPluginApi) {
       "INSERT INTO vaults (id, name, host_id, root_path, created_at) VALUES (?, ?, ?, ?, ?)",
     ).run("personal", "Personal", primaryHostId, rootPath, Date.now());
     bb.realtime.publish("vault-changed", { vaultId: "personal" });
+    invalidate([VAULTS_TAG, vaultTag("personal")]);
   }
 
   function listVaults(): Vault[] {
@@ -899,8 +607,9 @@ export default async function plugin(bb: BbPluginApi) {
 
   function vaultHostChanged(vaultId: string): void {
     unboundCandidates.delete(vaultId);
-    mentionSummaries.delete(vaultId);
+    forgetMentions(vaultId);
     bb.realtime.publish("vault-changed", { vaultId });
+    invalidate([VAULTS_TAG, vaultTag(vaultId), treeTag(vaultId)]);
   }
 
   // A NULL-host vault was saved when NULL meant "the server's machine". bb
@@ -962,124 +671,109 @@ export default async function plugin(bb: BbPluginApi) {
 
   // Summaries survive between listings and are re-read only when a note's
   // modification time or size changes. The key includes the host and root,
-  // so a rebound or moved vault starts over.
+  // so a rebound or moved vault starts over. A note that cannot be read is
+  // tried on every pass but reported once, until it reads or leaves the vault.
   const summaryCache = new Map<
     string,
-    Map<string, { modifiedAtMs: number; sizeBytes: number; note: NoteSummary }>
+    {
+      notes: Map<string, { modifiedAtMs: number; sizeBytes: number; note: NoteSummary }>;
+      unreadable: Set<string>;
+    }
   >();
 
-  async function listNoteSummaries(
+  const listNoteSummaries = Effect.fnUntraced(function* (
     vault: Vault,
     knownEntries?: VaultEntry[],
-    signal?: AbortSignal,
-  ): Promise<NoteSummary[]> {
-    const entries = knownEntries ?? (await listEntries(vault, signal)).entries;
+  ) {
+    const entries =
+      knownEntries ??
+      (yield* Effect.tryPromise({
+        try: (signal) => listEntries(vault, signal),
+        catch: (error) => error,
+      })).entries;
     const cacheKey = JSON.stringify([vault.id, vault.hostId, vault.rootPath]);
     const previous = summaryCache.get(cacheKey);
     const next = new Map<string, { modifiedAtMs: number; sizeBytes: number; note: NoteSummary }>();
     const stale: Array<Extract<VaultEntry, { kind: "file" }>> = [];
     for (const entry of entries) {
       if (entry.kind !== "file" || !MARKDOWN_PATH.test(entry.path)) continue;
-      const cached = previous?.get(entry.path);
+      const cached = previous?.notes.get(entry.path);
       if (cached?.modifiedAtMs === entry.modifiedAtMs && cached.sizeBytes === entry.sizeBytes) {
         next.set(entry.path, cached);
       } else {
         stale.push(entry);
       }
     }
-    let nextIndex = 0;
-    // Commit even when aborted: `next` holds only verified notes, so an
-    // interrupted pass still saves the reads it finished.
-    try {
-      await Promise.all(
-        Array.from({ length: Math.min(SUMMARY_READ_CONCURRENCY, stale.length) }, async () => {
-          while (nextIndex < stale.length) {
-            signal?.throwIfAborted();
-            const entry = stale[nextIndex++]!;
-            try {
-              const file = await bb.sdk.files.read({
-                ...hostArgs(vault),
-                path: absolutePath(vault, entry.path),
-                rootPath: vault.rootPath,
-                ...(signal ? { signal } : {}),
-              });
-              const fallback = path.posix.basename(entry.path).replace(MARKDOWN_PATH, "");
-              const summary = summarizeMarkdown(file.content, fallback);
-              next.set(entry.path, {
+    // An unreadable note has no summary, so it is stale while it is listed.
+    const unreadable = new Set(
+      stale.flatMap((entry) => (previous?.unreadable.has(entry.path) ? [entry.path] : [])),
+    );
+    // A note that cannot be read is left out, not the listing. Commit even
+    // when interrupted: `next` holds only verified notes, so an interrupted
+    // pass still saves the reads it finished.
+    yield* Effect.forEach(
+      stale,
+      (entry) =>
+        Effect.tryPromise({
+          try: (signal) =>
+            bb.sdk.files.read({
+              ...hostArgs(vault),
+              path: absolutePath(vault, entry.path),
+              rootPath: vault.rootPath,
+              signal,
+            }),
+          catch: (error) => error,
+        }).pipe(
+          Effect.map((file) => {
+            const fallback = path.posix.basename(entry.path).replace(MARKDOWN_PATH, "");
+            const summary = summarizeMarkdown(file.content, fallback);
+            unreadable.delete(entry.path);
+            next.set(entry.path, {
+              modifiedAtMs: entry.modifiedAtMs,
+              sizeBytes: entry.sizeBytes,
+              note: {
+                path: entry.path,
+                title: summary.title,
+                preview: summary.preview,
                 modifiedAtMs: entry.modifiedAtMs,
-                sizeBytes: entry.sizeBytes,
-                note: {
-                  path: entry.path,
-                  title: summary.title,
-                  preview: summary.preview,
-                  modifiedAtMs: entry.modifiedAtMs,
-                },
-              });
-            } catch {}
-          }
-        }),
-      );
-    } finally {
-      summaryCache.set(cacheKey, next);
-    }
-    signal?.throwIfAborted();
+              },
+            });
+          }),
+          Effect.catch((error) => {
+            if (unreadable.has(entry.path)) return Effect.void;
+            unreadable.add(entry.path);
+            return Effect.logWarning(
+              `cannot read ${entry.path} in vault ${vault.id}: ${errorMessage(error)}`,
+            );
+          }),
+        ),
+      { concurrency: SUMMARY_READ_CONCURRENCY, discard: true },
+    ).pipe(
+      Effect.ensuring(Effect.sync(() => summaryCache.set(cacheKey, { notes: next, unreadable }))),
+    );
     return entries
       .flatMap((entry) => {
         const cached = next.get(entry.path);
         return entry.kind === "file" && cached ? [cached.note] : [];
       })
       .sort((a, b) => b.modifiedAtMs - a.modifiedAtMs);
-  }
-
-  const mentionSummaries = new Map<
-    string,
-    {
-      rootPath: string;
-      hostId: string | null;
-      expiresAt: number;
-      notes: Promise<NoteSummary[]>;
-    }
-  >();
-  const mentionLifetime = new AbortController();
-  bb.onDispose(() => {
-    mentionLifetime.abort();
-    mentionSummaries.clear();
   });
 
-  function mentionNoteSummaries(vault: Vault): Promise<NoteSummary[]> {
-    const cached = mentionSummaries.get(vault.id);
-    if (
-      cached &&
-      cached.rootPath === vault.rootPath &&
-      cached.hostId === vault.hostId &&
-      cached.expiresAt > Date.now()
-    ) {
-      return cached.notes;
-    }
-    const entry = {
-      rootPath: vault.rootPath,
-      hostId: vault.hostId,
-      expiresAt: Infinity,
-      notes: listNoteSummaries(
-        vault,
-        undefined,
-        AbortSignal.any([mentionLifetime.signal, AbortSignal.timeout(MENTION_SUMMARY_TTL_MS)]),
-      ),
-    };
-    entry.notes = entry.notes.then(
-      (notes) => {
-        entry.expiresAt = Date.now() + MENTION_SUMMARY_TTL_MS;
-        return notes;
-      },
-      (error: unknown) => {
-        if (mentionSummaries.get(vault.id) === entry) {
-          mentionSummaries.delete(vault.id);
-        }
-        throw error;
-      },
+  const treeSummaries = new Map<string, Map<string, string>>();
+
+  // Drops one vault's mention summaries, or every vault's.
+  function forgetMentions(vaultId?: string): void {
+    Effect.runSync(
+      vaultId === undefined
+        ? Cache.invalidateAll(mentionSummaries)
+        : Effect.flatMap(Cache.keys(mentionSummaries), (vaults) =>
+            Effect.forEach(
+              [...vaults].filter((vault) => vault.id === vaultId),
+              (vault) => Cache.invalidate(mentionSummaries, vault),
+              { discard: true },
+            ),
+          ),
     );
-    mentionSummaries.set(vault.id, entry);
-    return entry.notes;
   }
 
   async function notebookData(vaultId?: string) {
@@ -1090,7 +784,8 @@ export default async function plugin(bb: BbPluginApi) {
         listEntries(vault),
         bb.sdk.hosts.list(),
       ]);
-      const notes = await listNoteSummaries(vault, entries);
+      const notes = await runtime.run(listNoteSummaries(vault, entries));
+      treeSummaries.set(vault.id, new Map(notes.map((note) => [note.path, note.title])));
       return {
         vaults: listVaults(),
         vault,
@@ -1133,7 +828,6 @@ export default async function plugin(bb: BbPluginApi) {
     contentEncoding?: "utf8" | "base64";
     expectedSha256?: unknown;
     createOnly?: boolean;
-    proposalOnly?: boolean;
   }) {
     const vault = getVault(args.vaultId);
     const relativePath = requireVaultPath(args.rawPath);
@@ -1152,36 +846,62 @@ export default async function plugin(bb: BbPluginApi) {
           : {}),
     });
     if (result.outcome === "written") {
-      mentionSummaries.delete(vault.id);
+      forgetMentions(vault.id);
       rememberWrite(vault.id, relativePath, result.sha256);
+      invalidate([
+        ...pathTags(vault.id, relativePath),
+        ...(treeChangedBy(vault.id, relativePath, args.content, args.contentEncoding)
+          ? [treeTag(vault.id)]
+          : []),
+      ]);
       // The hash lets the session that saved skip re-reading its own write.
       bb.realtime.publish("vault-changed", {
         vaultId: vault.id,
         path: relativePath,
         sha256: result.sha256,
-        ...(args.proposalOnly ? { proposalOnly: true } : {}),
       });
     }
     return result;
   }
 
-  const vaultOperations = new Map<string, Promise<unknown>>();
+  function invalidate(tags: string[]): void {
+    if (tags.length > 0) bb.rpc.experimental_invalidate([...new Set(tags)]);
+  }
 
-  async function serializeVault<T>(vaultId: string, work: () => Promise<T>): Promise<T> {
-    const key = vaultId;
-    const previous = vaultOperations.get(key) ?? Promise.resolve();
-    const current = previous
-      .catch(() => undefined)
-      .then(() => {
-        getVault(vaultId);
-        return work();
-      });
-    vaultOperations.set(key, current);
-    try {
-      return await current;
-    } finally {
-      if (vaultOperations.get(key) === current) vaultOperations.delete(key);
-    }
+  function treeChangedBy(
+    vaultId: string,
+    relativePath: string,
+    content: string,
+    contentEncoding: "utf8" | "base64" | undefined,
+  ): boolean {
+    if (!MARKDOWN_PATH.test(relativePath) || contentEncoding === "base64") return false;
+    const summaries = treeSummaries.get(vaultId);
+    if (!summaries) return true;
+    const next = deriveTitle(
+      content,
+      path.posix.basename(relativePath).replace(/\.(md|markdown)$/i, ""),
+    );
+    if (summaries.get(relativePath) === next) return false;
+    summaries.set(relativePath, next);
+    return true;
+  }
+
+  // Operations on one vault run one at a time, in arrival order; a failed
+  // one does not hold the next. Work queued for a vault removed meanwhile fails.
+  function serializeVault<T>(vaultId: string, work: () => Promise<T>): Promise<T> {
+    return runtime.run(
+      RcMap.get(vaultLocks, vaultId).pipe(
+        Effect.flatMap((lock) =>
+          lock.withPermit(
+            Effect.promise(async () => {
+              getVault(vaultId);
+              return work();
+            }),
+          ),
+        ),
+        Effect.scoped,
+      ),
+    );
   }
 
   function readProposal(vaultId: string, relativePath: string): Proposal | null {
@@ -1197,16 +917,7 @@ export default async function plugin(bb: BbPluginApi) {
     db.prepare(
       "INSERT INTO proposals (vault_id, path, data) VALUES (?, ?, ?) ON CONFLICT(vault_id, path) DO UPDATE SET data = excluded.data",
     ).run(proposal.vaultId, proposal.path, JSON.stringify(proposal));
-    bb.realtime.publish("vault-changed", {
-      vaultId: proposal.vaultId,
-      path: proposal.path,
-      proposalOnly: true,
-    });
-    bb.realtime.publish("proposal-changed", {
-      vaultId: proposal.vaultId,
-      path: proposal.path,
-      version: proposal.version,
-    });
+    invalidate([documentTag(proposal.vaultId, proposal.path)]);
     return proposal;
   }
 
@@ -1344,33 +1055,36 @@ export default async function plugin(bb: BbPluginApi) {
     const vault = getVault(vaultId);
     const from = requireVaultPath(fromValue);
     const to = requireVaultPath(toValue);
-    return serializeVault(vault.id, async () => {
-      await bb.sdk.files.move({
-        ...hostArgs(vault),
-        sourcePath: absolutePath(vault, from),
-        destinationPath: absolutePath(vault, to),
-        rootPath: vault.rootPath,
-      });
-      db.transaction(() => {
-        const rows = db
-          .prepare(
-            "SELECT data FROM proposals WHERE vault_id = ? AND (path = ? OR substr(path, 1, length(?)) = ?)",
-          )
-          .all(vault.id, from, `${from}/`, `${from}/`);
-        deleteProposals(vault.id, from);
-        deleteProposals(vault.id, to);
-        const insert = db.prepare("INSERT INTO proposals (vault_id, path, data) VALUES (?, ?, ?)");
-        for (const row of rows) {
-          const { data } = z.object({ data: z.string() }).parse(row);
-          const proposal = proposalSchema.parse(JSON.parse(data));
-          proposal.path = to + proposal.path.slice(from.length);
-          insert.run(vault.id, proposal.path, JSON.stringify(proposal));
-        }
-      })();
-      mentionSummaries.delete(vault.id);
-      bb.realtime.publish("vault-changed", { vaultId: vault.id });
-      return { path: to };
+    return serializeVault(vault.id, () => moveWithinVault(vault, from, to));
+  }
+
+  async function moveWithinVault(vault: Vault, from: string, to: string) {
+    await bb.sdk.files.move({
+      ...hostArgs(vault),
+      sourcePath: absolutePath(vault, from),
+      destinationPath: absolutePath(vault, to),
+      rootPath: vault.rootPath,
     });
+    db.transaction(() => {
+      const rows = db
+        .prepare(
+          "SELECT data FROM proposals WHERE vault_id = ? AND (path = ? OR substr(path, 1, length(?)) = ?)",
+        )
+        .all(vault.id, from, `${from}/`, `${from}/`);
+      deleteProposals(vault.id, from);
+      deleteProposals(vault.id, to);
+      const insert = db.prepare("INSERT INTO proposals (vault_id, path, data) VALUES (?, ?, ?)");
+      for (const row of rows) {
+        const { data } = z.object({ data: z.string() }).parse(row);
+        const proposal = proposalSchema.parse(JSON.parse(data));
+        proposal.path = to + proposal.path.slice(from.length);
+        insert.run(vault.id, proposal.path, JSON.stringify(proposal));
+      }
+    })();
+    forgetMentions(vault.id);
+    treeSummaries.delete(vault.id);
+    invalidate([treeTag(vault.id), ...pathTags(vault.id, from), ...pathTags(vault.id, to)]);
+    return { path: to };
   }
 
   function deleteProposals(vaultId: string, relativePath: string) {
@@ -1394,8 +1108,9 @@ export default async function plugin(bb: BbPluginApi) {
         recursive,
       });
       deleteProposals(vault.id, relativePath);
-      mentionSummaries.delete(vault.id);
-      bb.realtime.publish("vault-changed", { vaultId: vault.id });
+      forgetMentions(vault.id);
+      treeSummaries.get(vault.id)?.delete(relativePath);
+      invalidate([treeTag(vault.id), ...pathTags(vault.id, relativePath)]);
       return { ok: true };
     });
   }
@@ -1756,6 +1471,7 @@ export default async function plugin(bb: BbPluginApi) {
     }
     const appliedCount =
       written.length + deleted.length + createdDirectories.length + deletedDirectories.length;
+    if (createdDirectories.length > 0) invalidate([treeTag(vault.id)]);
     return {
       outcome:
         errors.length > 0 || (conflicts.length > 0 && appliedCount > 0)
@@ -1770,6 +1486,64 @@ export default async function plugin(bb: BbPluginApi) {
       conflicts,
       errors,
     };
+  }
+
+  function previewTarget(vault: Vault): PreviewTarget {
+    return { hostId: vaultHostId(vault), rootPath: vault.rootPath };
+  }
+
+  function previewLease(vault: Vault) {
+    return targetPreviewLease(previewTarget(vault));
+  }
+
+  // A reader that joined a lease that then failed asks for its own: the
+  // failure is the first caller's to report.
+  const sharedPreviewLease = Effect.fnUntraced(function* (target: PreviewTarget) {
+    const joining = yield* Cache.has(previewLeases, target);
+    const lease = awaitShared(Cache.get(previewLeases, target));
+    return yield* joining ? lease.pipe(Effect.catch(() => lease)) : lease;
+  });
+
+  function targetPreviewLease(target: PreviewTarget): Promise<PreviewLease> {
+    return runtime.run(sharedPreviewLease(target));
+  }
+
+  function openedWatchId(target: { hostId: string; path: string }) {
+    return createHash("sha256")
+      .update(`${target.hostId}\0${target.path}`)
+      .digest("hex")
+      .slice(0, 32);
+  }
+
+  async function watchOpenedTarget(target: { hostId: string; path: string }, signal?: AbortSignal) {
+    const watchId = openedWatchId(target);
+    openedFileWatches.set(watchId, target.hostId);
+    const { sha256 } = await hostFiles.call(
+      "watchFile",
+      {
+        watchId,
+        path: target.path,
+        leaseMs: OPENED_FILE_LEASE_MS,
+      },
+      { hostId: target.hostId, ...(signal ? { signal } : {}) },
+    );
+    return { watchId, sha256, renewWithinMs: OPENED_FILE_LEASE_MS / 3 };
+  }
+
+  async function titleRenameTarget(
+    vault: Vault,
+    currentPath: string,
+    content: string,
+  ): Promise<string | null> {
+    if (!/^untitled(?: \d+)?\.(md|markdown)$/i.test(path.posix.basename(currentPath))) return null;
+    if (parseMarkdownDocument(content).title) return null;
+    const base = kebabCase(deriveTitle(content, ""));
+    if (!base) return null;
+    const parent = path.posix.dirname(currentPath);
+    const extension = path.posix.extname(currentPath);
+    const desired = parent === "." ? `${base}${extension}` : `${parent}/${base}${extension}`;
+    if (desired.toLowerCase() === currentPath.toLowerCase()) return null;
+    return (await readExistingFile(vault, desired)) === null ? desired : null;
   }
 
   const handlers: PluginRpcHandlers<typeof docsRpcContract> = {
@@ -1849,7 +1623,6 @@ export default async function plugin(bb: BbPluginApi) {
             rawPath: input.path,
             content: restoring ? proposal.baseContent : proposal.content,
             expectedSha256,
-            proposalOnly: true,
           });
           if (result.outcome === "conflict") throw new Error(conflictMessage);
           next.resolvedSha256 = result.sha256;
@@ -1871,6 +1644,51 @@ export default async function plugin(bb: BbPluginApi) {
     },
     async readNote(input) {
       return readFile(input.vaultId, input.path);
+    },
+    async readDocument(input) {
+      const vault = getVault(input.vaultId);
+      return serializeVault(vault.id, async () => {
+        const [file, preview] = await Promise.all([
+          readFile(vault.id, input.path).catch((error: unknown) => {
+            if (!isMissingFileError(error)) throw error;
+            throw new experimental_PluginRpcRefusal({
+              code: "not_found",
+              message: `Path does not exist: ${input.path}`,
+            });
+          }),
+          previewLease(vault),
+        ]);
+        return {
+          vaultId: vault.id,
+          path: input.path,
+          content: file.content,
+          sha256: file.sha256,
+          proposal: readProposal(vault.id, input.path),
+          preview,
+        };
+      });
+    },
+    async saveDocument(input) {
+      const vault = getVault(input.vaultId);
+      return serializeVault(vault.id, async () => {
+        const result = await writeFile({
+          vaultId: vault.id,
+          rawPath: input.path,
+          content: input.content,
+          expectedSha256: input.expectedSha256,
+        });
+        if (result.outcome === "conflict")
+          throw new experimental_PluginRpcRefusal({
+            code: "conflict",
+            message: "This document changed elsewhere.",
+          });
+        const destination = input.renameToTitle
+          ? await titleRenameTarget(vault, input.path, input.content)
+          : null;
+        if (destination === null) return { path: input.path, sha256: result.sha256 };
+        await moveWithinVault(vault, input.path, destination);
+        return { path: destination, sha256: result.sha256 };
+      });
     },
     async saveNote(input) {
       return serializeVault(getVault(input.vaultId).id, () =>
@@ -1897,7 +1715,7 @@ export default async function plugin(bb: BbPluginApi) {
         rootPath: vault.rootPath,
         recursive: false,
       });
-      bb.realtime.publish("vault-changed", { vaultId: vault.id });
+      invalidate([treeTag(vault.id)]);
       return { path: relativePath };
     },
     async reorderFiles(input) {
@@ -1937,7 +1755,7 @@ export default async function plugin(bb: BbPluginApi) {
         paths.forEach((filePath, position) => insert.run(vault.id, parent, filePath, position));
       });
       replaceOrder();
-      bb.realtime.publish("vault-changed", { vaultId: vault.id });
+      invalidate([treeTag(vault.id)]);
       return { paths };
     },
     async movePath(input) {
@@ -1983,7 +1801,7 @@ export default async function plugin(bb: BbPluginApi) {
       db.prepare(
         "INSERT INTO vaults (id, name, host_id, root_path, created_at) VALUES (?, ?, ?, ?, ?)",
       ).run(id, name, hostId, resolvedRoot, Date.now());
-      bb.realtime.publish("vault-changed", { vaultId: id });
+      invalidate([VAULTS_TAG, vaultTag(id)]);
       return getVault(id);
     },
     async setVaultHost(input) {
@@ -2020,8 +1838,9 @@ export default async function plugin(bb: BbPluginApi) {
           db.prepare("DELETE FROM entry_order WHERE vault_id = ?").run(id);
           db.prepare("DELETE FROM vaults WHERE id = ?").run(id);
         })();
-        mentionSummaries.delete(id);
-        bb.realtime.publish("vault-changed", { vaultId: id });
+        forgetMentions(id);
+        treeSummaries.delete(id);
+        invalidate([VAULTS_TAG, treeTag(id)]);
         return { ok: true as const };
       });
     },
@@ -2064,10 +1883,7 @@ export default async function plugin(bb: BbPluginApi) {
         hostArgs(vault),
       );
       if (file === null) throw new Error(`File not found: ${relativePath}`);
-      return bb.sdk.files.createPreview({
-        ...hostArgs(vault),
-        rootPath: vault.rootPath,
-      });
+      return previewLease(vault);
     },
     async openFile(input) {
       const target = await resolveOpenerFile(input.source, input.path);
@@ -2078,10 +1894,7 @@ export default async function plugin(bb: BbPluginApi) {
       };
       const [file, preview] = await Promise.all([
         bb.sdk.files.read(args),
-        bb.sdk.files.createPreview({
-          hostId: target.hostId,
-          rootPath: target.rootPath,
-        }),
+        targetPreviewLease({ hostId: target.hostId, rootPath: target.rootPath }),
       ]);
       const pathApi = path.win32.isAbsolute(target.rootPath) ? path.win32 : path.posix;
       return {
@@ -2093,17 +1906,7 @@ export default async function plugin(bb: BbPluginApi) {
     },
     async watchOpenedFile(input) {
       const target = await resolveOpenerFile(input.source, input.path);
-      const watchId = createHash("sha256")
-        .update(`${target.hostId}\0${target.path}`)
-        .digest("hex")
-        .slice(0, 32);
-      openedFileWatches.set(watchId, target.hostId);
-      const { sha256 } = await hostFiles.call(
-        "watchFile",
-        { watchId, path: target.path, leaseMs: OPENED_FILE_LEASE_MS },
-        { hostId: target.hostId },
-      );
-      return { watchId, sha256, renewWithinMs: OPENED_FILE_LEASE_MS / 3 };
+      return watchOpenedTarget(target);
     },
     async saveOpenedFile(input) {
       const target = await resolveOpenerFile(input.source, input.path);
@@ -2116,7 +1919,14 @@ export default async function plugin(bb: BbPluginApi) {
           ? { expectedSha256: input.expectedSha256 }
           : {}),
       });
-      if (result.outcome === "written") mentionSummaries.clear();
+      if (result.outcome === "written") {
+        forgetMentions();
+        for (const reader of openedFileReaders.get(openedWatchId(target)) ?? []) {
+          reader.sha256 = result.sha256;
+          reader.revision += 1;
+        }
+        invalidate([openedFileTag(input.source, input.path)]);
+      }
       return result;
     },
   };
@@ -3516,22 +3326,24 @@ export default async function plugin(bb: BbPluginApi) {
       const vaults = listVaults().filter(
         (vault) => vault.hostId !== null && (connected === null || connected.has(vault.hostId)),
       );
-      const settled = await Promise.allSettled(
-        vaults.map(
+      // A failed scan and one past the wait both add nothing.
+      const notesByVault = await runtime.run(
+        Effect.forEach(
+          vaults,
           (vault) =>
-            new Promise<NoteSummary[]>((resolve, reject) => {
-              const timer = setTimeout(() => resolve([]), MENTION_VAULT_WAIT_MS);
-              mentionNoteSummaries(vault)
-                .then(resolve, reject)
-                .finally(() => clearTimeout(timer));
-            }),
+            awaitShared(Cache.get(mentionSummaries, vault)).pipe(
+              Effect.timeoutOrElse({
+                duration: MENTION_VAULT_WAIT_MS,
+                orElse: () => Effect.succeed([]),
+              }),
+              Effect.orElseSucceed((): NoteSummary[] => []),
+            ),
+          { concurrency: "unbounded" },
         ),
       );
       const matches = [];
       for (const [index, vault] of vaults.entries()) {
-        const result = settled[index]!;
-        if (result.status === "rejected") continue;
-        for (const note of result.value) {
+        for (const note of notesByVault[index]!) {
           if (
             needle &&
             !`${vault.name} ${note.title} ${note.preview} ${note.path}`
@@ -3587,8 +3399,9 @@ export default async function plugin(bb: BbPluginApi) {
       }
     })();
     for (const vault of removed) {
-      mentionSummaries.delete(vault.id);
+      forgetMentions(vault.id);
       bb.realtime.publish("vault-changed", { vaultId: vault.id });
+      invalidate([VAULTS_TAG, vaultTag(vault.id), treeTag(vault.id)]);
     }
     // On failure the watch-vaults service retries.
     await ensureDefaultVault().catch((error: unknown) =>
@@ -3621,101 +3434,290 @@ export default async function plugin(bb: BbPluginApi) {
 
   // Each vault is watched by the native watcher on its own host. The
   // server's filesystem is not the vault's, so watching it would see nothing.
-  bb.background.service("watch-vaults", {
-    async start(signal) {
-      const armed = new Map<string, { hostId: string; rootPath: string }>();
-      const warned = new Set<string>();
-      let setupWarning: string | null = null;
-      let wake: (() => void) | null = null;
-      // `paths` names what changed when the host could; without it, anything
-      // in the vault may have.
-      const changed = (vaultId: string, paths?: string[]) => {
-        mentionSummaries.delete(vaultId);
-        bb.realtime.publish("vault-changed", { vaultId, ...(paths ? { paths } : {}) });
-      };
-      // Re-arming publishes a change, since changes made while unwatched are unknown.
-      const offSignal = hostFiles.experimental_onSignal("vaultChanged", ({ hostId, payload }) => {
-        if (armed.get(payload.vaultId)?.hostId !== hostId) return;
-        if (payload.kind === "watch-error") {
-          armed.delete(payload.vaultId);
-          wake?.();
-          return;
-        }
-        if (payload.changes === undefined) return changed(payload.vaultId);
-        const fresh = payload.changes.filter((change) => !isOwnEcho(payload.vaultId, change));
-        if (fresh.length > 0)
-          changed(
-            payload.vaultId,
-            fresh.map((change) => change.path),
-          );
-      });
-      // A restarted worker has lost its watches.
-      const offExit = hostFiles.experimental_onWorkerExit(({ hostId }) => {
-        for (const [vaultId, watch] of armed) if (watch.hostId === hostId) armed.delete(vaultId);
-        wake?.();
-      });
-      const unwatch = (vaultId: string, hostId: string) =>
-        void hostFiles.call("unwatchVault", { vaultId }, { hostId }).catch(() => {});
-      try {
-        while (!signal.aborted) {
-          try {
+  const watchVaults = Effect.gen(function* () {
+    const armed = new Map<string, { hostId: string; rootPath: string }>();
+    const warned = new Set<string>();
+    let setupWarning: string | null = null;
+    // A lost watch ends the wait early. One pending wake is enough, and a
+    // wake during a poll starts the next one at once.
+    const wakeups = yield* Queue.sliding<void>(1);
+    const wake = () => {
+      Queue.offerUnsafe(wakeups, undefined);
+    };
+    // `paths` names what changed when the host could; without it, anything
+    // in the vault may have.
+    const changed = (vaultId: string, paths?: string[]) => {
+      forgetMentions(vaultId);
+      bb.realtime.publish("vault-changed", { vaultId, ...(paths ? { paths } : {}) });
+      invalidate(
+        paths
+          ? [treeTag(vaultId), ...paths.flatMap((p) => pathTags(vaultId, p))]
+          : [treeTag(vaultId), vaultTag(vaultId)],
+      );
+    };
+    // Re-arming publishes a change, since changes made while unwatched are unknown.
+    yield* Effect.acquireRelease(
+      Effect.sync(() =>
+        hostFiles.experimental_onSignal("vaultChanged", ({ hostId, payload }) => {
+          if (armed.get(payload.vaultId)?.hostId !== hostId) return;
+          if (payload.kind === "watch-error") {
+            armed.delete(payload.vaultId);
+            wake();
+            return;
+          }
+          if (payload.changes === undefined) return changed(payload.vaultId);
+          const fresh = payload.changes.filter((change) => !isOwnEcho(payload.vaultId, change));
+          if (fresh.length > 0)
+            changed(
+              payload.vaultId,
+              fresh.map((change) => change.path),
+            );
+        }),
+      ),
+      (off) => Effect.sync(off),
+    );
+    // A restarted worker has lost its watches.
+    yield* Effect.acquireRelease(
+      Effect.sync(() =>
+        hostFiles.experimental_onWorkerExit(({ hostId }) => {
+          for (const [vaultId, watch] of armed) if (watch.hostId === hostId) armed.delete(vaultId);
+          wake();
+        }),
+      ),
+      (off) => Effect.sync(off),
+    );
+    const unwatch = (vaultId: string, hostId: string) =>
+      void hostFiles.call("unwatchVault", { vaultId }, { hostId }).catch(() => {});
+    yield* Effect.addFinalizer(() =>
+      Effect.sync(() => {
+        for (const [vaultId, watch] of armed) unwatch(vaultId, watch.hostId);
+      }),
+    );
+
+    // Arming subscribes the vault's whole tree, and the host finishes it even
+    // after the caller stops waiting. So each vault has one arming at a time,
+    // which records its answer whenever it comes. The host may then hold a
+    // watch for a vault removed or moved meanwhile, or for an arming the
+    // service stopped; that watch is dropped, as an armed one would be.
+    const arms = yield* FiberMap.make<string>();
+    const arm = Effect.fnUntraced(function* (vault: Vault, hostId: string) {
+      const answer = yield* Effect.tryPromise({
+        try: (signal) =>
+          hostFiles.call(
+            "watchVault",
+            { vaultId: vault.id, rootPath: vault.rootPath },
+            { hostId, signal },
+          ),
+        catch: (error) => error,
+      }).pipe(
+        Effect.onInterrupt(() => Effect.sync(() => unwatch(vault.id, hostId))),
+        Effect.result,
+      );
+      const current = listVaults().find((candidate) => candidate.id === vault.id);
+      if (current?.hostId !== hostId || current.rootPath !== vault.rootPath) {
+        unwatch(vault.id, hostId);
+      } else if (Result.isSuccess(answer)) {
+        armed.set(vault.id, { hostId, rootPath: vault.rootPath });
+        warned.delete(vault.id);
+        changed(vault.id);
+      } else if (!warned.has(vault.id)) {
+        warned.add(vault.id);
+        yield* Effect.logWarning(`cannot watch vault ${vault.id}: ${errorMessage(answer.failure)}`);
+      }
+    });
+
+    const poll = Effect.gen(function* () {
+      const setUp = yield* Effect.result(
+        Effect.tryPromise({
+          try: async () => {
             await ensureDefaultVault();
             await bindLegacyVaults();
-            setupWarning = null;
-          } catch (error) {
-            const message = errorMessage(error);
-            if (message !== setupWarning) bb.log.warn(`could not set up vaults: ${message}`);
-            setupWarning = message;
-          }
-          const vaults = listVaults();
-          const hosts = await bb.sdk.hosts.list().catch(() => []);
-          const connected = new Set(
-            hosts.filter((host) => host.status === "connected").map((host) => host.id),
-          );
-          for (const [vaultId, watch] of armed) {
-            const vault = vaults.find((candidate) => candidate.id === vaultId);
-            if (vault?.hostId === watch.hostId && vault.rootPath === watch.rootPath) {
-              if (connected.has(watch.hostId)) continue;
-            } else {
-              unwatch(vaultId, watch.hostId);
-            }
-            // Signals sent while a host was away are lost: re-arm on return.
-            armed.delete(vaultId);
-          }
-          for (const vaultId of await lostWatches(armed, connected, signal)) {
-            armed.delete(vaultId);
-            changed(vaultId);
-          }
-          for (const vault of vaults) {
-            if (!vault.hostId || armed.has(vault.id) || !connected.has(vault.hostId)) continue;
-            const watch = { hostId: vault.hostId, rootPath: vault.rootPath };
-            try {
-              await hostFiles.call(
-                "watchVault",
-                { vaultId: vault.id, rootPath: vault.rootPath },
-                { hostId: vault.hostId, signal },
-              );
-              armed.set(vault.id, watch);
-              warned.delete(vault.id);
-              changed(vault.id);
-            } catch (error) {
-              if (signal.aborted) break;
-              if (!warned.has(vault.id)) {
-                warned.add(vault.id);
-                bb.log.warn(`cannot watch vault ${vault.id}: ${errorMessage(error)}`);
-              }
-            }
-          }
-          const pause = new AbortController();
-          wake = () => pause.abort();
-          await waitForDelay(10_000, AbortSignal.any([signal, pause.signal]));
-          wake = null;
+          },
+          catch: errorMessage,
+        }),
+      );
+      const setUpFailure = Result.isFailure(setUp) ? setUp.failure : null;
+      if (setUpFailure !== null && setUpFailure !== setupWarning)
+        yield* Effect.logWarning(`could not set up vaults: ${setUpFailure}`);
+      setupWarning = setUpFailure;
+      const vaults = listVaults();
+      const hosts = yield* Effect.promise(() => bb.sdk.hosts.list().catch(() => []));
+      const connected = new Set(
+        hosts.filter((host) => host.status === "connected").map((host) => host.id),
+      );
+      for (const [vaultId, watch] of armed) {
+        const vault = vaults.find((candidate) => candidate.id === vaultId);
+        if (vault?.hostId === watch.hostId && vault.rootPath === watch.rootPath) {
+          if (connected.has(watch.hostId)) continue;
+        } else {
+          unwatch(vaultId, watch.hostId);
         }
-      } finally {
-        offSignal();
-        offExit();
-        for (const [vaultId, watch] of armed) unwatch(vaultId, watch.hostId);
+        // Signals sent while a host was away are lost: re-arm on return.
+        armed.delete(vaultId);
       }
+      for (const vaultId of yield* Effect.promise((signal) =>
+        lostWatches(armed, connected, signal),
+      )) {
+        armed.delete(vaultId);
+        changed(vaultId);
+      }
+      // One slow machine must not leave the others' vaults unwatched. A vault
+      // still arming from an earlier poll keeps that call; this poll neither
+      // replaces it nor waits on it again.
+      yield* Effect.forEach(
+        vaults.flatMap((vault) =>
+          vault.hostId && !armed.has(vault.id) && connected.has(vault.hostId)
+            ? [{ vault, hostId: vault.hostId }]
+            : [],
+        ),
+        ({ vault, hostId }) =>
+          FiberMap.run(arms, vault.id, arm(vault, hostId), { onlyIfMissing: true }).pipe(
+            Effect.flatMap(Fiber.await),
+            Effect.timeoutOption(VAULT_POLL_MS),
+          ),
+        { concurrency: VAULT_ARM_CONCURRENCY, discard: true },
+      );
+      yield* Effect.raceFirst(Effect.sleep(VAULT_POLL_MS), Queue.take(wakeups));
+    });
+
+    return yield* Effect.forever(poll);
+  }).pipe(Effect.scoped);
+
+  bb.background.service("watch-vaults", { start: runtime.service(watchVaults) });
+
+  // A page renews its opened file's watch and preview while it shows the
+  // file. A failed renewal retries with backoff. A wake from a restarted
+  // worker starts over at once, cutting a wait or a backoff short.
+  const keepOpenedFileWatched = Effect.fnUntraced(function* (
+    source: OpenerSource,
+    filePath: string,
+  ) {
+    const wakeups = yield* Queue.sliding<void>(1);
+    let watchId: string | undefined;
+    let previousPreview: string | null = null;
+    const reader: OpenedFileReader = {
+      tag: openedFileTag(source, filePath),
+      sha256: undefined,
+      revision: 0,
+      wake() {
+        Queue.offerUnsafe(wakeups, undefined);
+      },
+    };
+    const detach = () => {
+      if (!watchId) return;
+      const readers = openedFileReaders.get(watchId);
+      readers?.delete(reader);
+      if (readers?.size === 0) {
+        openedFileReaders.delete(watchId);
+        openedFileWatches.delete(watchId);
+      }
+      watchId = undefined;
+    };
+    yield* Effect.addFinalizer(() => Effect.sync(detach));
+
+    // Renews once and answers how long until the next renewal.
+    const renew = Effect.gen(function* () {
+      const target = yield* Effect.tryPromise({
+        try: () => resolveOpenerFile(source, filePath),
+        catch: (error) => error,
+      });
+      const nextWatchId = openedWatchId(target);
+      if (nextWatchId !== watchId) {
+        detach();
+        watchId = nextWatchId;
+        reader.sha256 = undefined;
+        const readers = openedFileReaders.get(watchId) ?? new Set<typeof reader>();
+        readers.add(reader);
+        openedFileReaders.set(watchId, readers);
+      }
+      const revision = reader.revision;
+      const watch = yield* Effect.tryPromise({
+        try: (signal) => watchOpenedTarget(target, signal),
+        catch: (error) => error,
+      });
+      const lease = yield* sharedPreviewLease({
+        hostId: target.hostId,
+        rootPath: target.rootPath,
+      });
+      const hashChanged = reader.revision === revision && reader.sha256 !== watch.sha256;
+      if (reader.revision === revision) reader.sha256 = watch.sha256;
+      if (hashChanged || (previousPreview !== null && previousPreview !== lease.baseUrl))
+        invalidate([reader.tag]);
+      previousPreview = lease.baseUrl;
+      return Math.min(
+        watch.renewWithinMs,
+        Math.max(1_000, lease.expiresAtMs - PREVIEW_RENEW_BEFORE_MS - Date.now() + 1_000),
+      );
+    });
+
+    // A wake never interrupts a renewal's host calls: it waits in the queue
+    // and ends the wait or backoff that follows.
+    let failures = 0;
+    return yield* Effect.forever(
+      Effect.gen(function* () {
+        const renewed = yield* Effect.result(renew);
+        let delay: number;
+        if (Result.isSuccess(renewed)) {
+          delay = renewed.success;
+          failures = 0;
+        } else {
+          if (failures === 0)
+            yield* Effect.logWarning(`cannot watch opened file: ${errorMessage(renewed.failure)}`);
+          delay = openedFileRetryMs(failures);
+          failures += 1;
+        }
+        yield* Effect.raceFirst(Effect.sleep(delay), Queue.take(wakeups));
+      }),
+    );
+  }, Effect.scoped);
+
+  // While a preview is watched, its document is re-read as the lease nears
+  // expiry, so the page picks up the renewed lease.
+  const renewPreviewWhileWatched = Effect.fnUntraced(
+    function* (vaultId: string, relativePath: string) {
+      const lease = yield* Effect.try({
+        try: () => previewTarget(getVault(vaultId)),
+        catch: (error) => error,
+      }).pipe(Effect.flatMap(sharedPreviewLease), Effect.retry(Schedule.spaced("5 seconds")));
+      yield* Effect.sleep(
+        Math.max(1_000, lease.expiresAtMs - PREVIEW_RENEW_BEFORE_MS - Date.now() + 1_000),
+      );
+      invalidate([documentTag(vaultId, relativePath)]);
     },
+    (renewal) => Effect.forever(renewal),
+  );
+
+  // A watched read's producer runs until the read is no longer watched.
+  function produceWhileWatched(producer: Effect.Effect<never, unknown>, signal: AbortSignal): void {
+    runtime.run(producer, signal).catch((error: unknown) => {
+      if (!signal.aborted)
+        bb.log.error(`a watched read stopped refreshing: ${errorMessage(error)}`);
+    });
+  }
+
+  bb.rpc.experimental_whileWatched("openFile", (read, signal) => {
+    if (!("input" in read)) return;
+    const input = docsRpcContract.openFile.input.safeParse(read.input);
+    if (!input.success) return;
+    produceWhileWatched(keepOpenedFileWatched(input.data.source, input.data.path), signal);
+  });
+  bb.rpc.experimental_whileWatched("preparePreview", (read, signal) => {
+    if (!("input" in read)) return;
+    const input = docsRpcContract.preparePreview.input.safeParse(read.input);
+    if (!input.success) return;
+    const vault = listVaults().find(
+      (candidate) => input.data.vaultId === undefined || candidate.id === input.data.vaultId,
+    );
+    if (vault) produceWhileWatched(renewPreviewWhileWatched(vault.id, input.data.path), signal);
+  });
+  bb.rpc.experimental_whileWatched("readDocument", (read, signal) => {
+    if (!("input" in read)) return;
+    const input = docsRpcContract.readDocument.input.safeParse(read.input);
+    if (!input.success) return;
+    const vault = listVaults().find((candidate) => candidate.id === input.data.vaultId);
+    if (!vault) return;
+    produceWhileWatched(renewPreviewWhileWatched(vault.id, input.data.path), signal);
   });
 }
+
+export { docsRpcContract } from "./contract.js";

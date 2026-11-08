@@ -28,6 +28,11 @@ import {
   reviewsSchema,
   reviewUrlSchema,
 } from "./schema.ts";
+import {
+  hostPullRequestLookupSchema,
+  pullRequestActionSchema,
+  THREAD_PULL_REQUESTS_MAX_KEYS,
+} from "./pull-request.ts";
 
 const target = z.object({
   environmentPath: environmentPathSchema,
@@ -46,16 +51,23 @@ export const BLOB_CHUNK_TIMEOUT_MS = LFS_DOWNLOAD_MS + 15_000;
 
 export const gitbutlerHostContract = defineRpcContract({
   repositories: {
+    experimental_retryable: true,
     input: target.strict(),
     output: repositoriesSchema,
   },
-  repository: { input: target.strict(), output: resolvedRepositorySchema },
+  repository: {
+    experimental_retryable: true,
+    input: target.strict(),
+    output: resolvedRepositorySchema,
+  },
   checkoutIdentity: {
+    experimental_retryable: true,
     input: target.strict(),
     output: z.object({ key: z.string(), identity: checkoutIdentitySchema }).strict(),
   },
-  workspace: { input: target.strict(), output: hostWorkspaceSchema },
+  workspace: { experimental_retryable: true, input: target.strict(), output: hostWorkspaceSchema },
   baseHistory: {
+    experimental_retryable: true,
     input: target
       .extend({
         from: commitIdSchema,
@@ -66,6 +78,7 @@ export const gitbutlerHostContract = defineRpcContract({
     output: baseHistorySchema,
   },
   patches: {
+    experimental_retryable: true,
     input: target.extend({ source: z.union([patchSourceSchema, rangeSourceSchema]) }).strict(),
     output: patchesSchema,
   },
@@ -115,18 +128,68 @@ export const gitbutlerHostContract = defineRpcContract({
       .strict(),
     output: checkoutIdentitySchema,
   },
+  // Forge reads need the full transport budget instead of restarting halfway.
   reviewUrl: {
     input: target.extend({ branch: branchNameSchema }).strict(),
     output: reviewUrlSchema,
   },
   reviews: { input: target.strict(), output: reviewsSchema },
-  oplog: { input: target.strict(), output: oplogSchema },
-  parkedBranches: { input: target.strict(), output: parkedBranchesSchema },
-  origin: { input: target.strict(), output: repositoryOriginSchema },
+  /**
+   * Each branch's pull request, read with `gh pr view` in the checkout, or
+   * `workspace: false` outside a GitButler workspace, where bb's bundled
+   * GitHub PR Status already reads the checked-out branch. With `fallback`,
+   * also the one applied branch GitButler knows a review for, if exactly one.
+   */
+  pullRequests: {
+    experimental_retryable: true,
+    input: target
+      .extend({
+        branches: z.array(branchNameSchema).max(THREAD_PULL_REQUESTS_MAX_KEYS),
+        fallback: z.boolean(),
+      })
+      .strict(),
+    output: z.discriminatedUnion("workspace", [
+      z.object({ workspace: z.literal(false) }).strict(),
+      z
+        .object({
+          workspace: z.literal(true),
+          fallbackBranch: z.string().nullable(),
+          lookups: z.record(z.string(), hostPullRequestLookupSchema),
+        })
+        .strict(),
+    ]),
+  },
+  /** Marks a branch's pull request ready or draft, or merges it, after reading it again. */
+  pullRequestAction: {
+    input: target
+      .extend({
+        branch: branchNameSchema,
+        action: pullRequestActionSchema,
+        /** The pull request's URL, which names its repository as well as its number. */
+        expectedUrl: z.string().url(),
+        expectedHeadOid: z
+          .string()
+          .regex(/^[0-9a-f]{40,64}$/)
+          .nullable(),
+      })
+      .strict(),
+    output: z.discriminatedUnion("ok", [
+      z.object({ ok: z.literal(true), number: z.number().int().positive() }).strict(),
+      z.object({ ok: z.literal(false), message: z.string().min(1) }).strict(),
+    ]),
+  },
+  oplog: { experimental_retryable: true, input: target.strict(), output: oplogSchema },
+  parkedBranches: {
+    experimental_retryable: true,
+    input: target.strict(),
+    output: parkedBranchesSchema,
+  },
+  origin: { experimental_retryable: true, input: target.strict(), output: repositoryOriginSchema },
   /**
    * Matching-origin checkouts among bb's known paths and their registered
    * linked worktrees. GitButler workspaces retain their stacks; other named
    * Git checkouts expose only a read-only branch and latest commit.
+   * Scans keep the full timeout: a transport retry discards their progress.
    */
   checkouts: {
     input: z

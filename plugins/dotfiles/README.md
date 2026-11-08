@@ -82,7 +82,7 @@ groups and every task name are fixed, so a differently shaped repo still reads
 
 Open the **Dotfiles** panel in bb, or run `bb dotfiles`.
 
-- **Machine menu.** The Files tab header picks the machine and shows the repo path on
+- **Machine menu.** The sidebar's Files section header picks the machine and shows the repo path on
   it. The panel header names the machine too. An offline machine shows
   `<name> is not connected.` instead of an empty list.
 - **File list.** Five fixed groups — agent config, settings overlays, shell, mise, repo
@@ -131,7 +131,8 @@ stderr, so stdout stays the command's own output.
 
 | Symptom                                               | Cause                                                                                 |
 | ----------------------------------------------------- | ------------------------------------------------------------------------------------- |
-| Every row reads `missing`, branch reads `missing`     | `repoPath` does not exist on that machine, or the repo does not match the layout      |
+| `No dotfiles repository at <path>`                    | `repoPath` does not exist on that machine; `bb dotfiles` commands fail the same way   |
+| Every row reads `missing`                             | The repo exists but does not match the fixed layout                                   |
 | `<machine> is not connected`                          | That machine's bb host daemon is offline. Pick another machine or reconnect it        |
 | A task exits 127 with raw shell text                  | `mise`, `git`, or `npx` is not on `PATH` in the login shell the plugin resolved       |
 | A task appears to hang, then dumps all output at once | Expected. Output is buffered until the command exits. Tasks are killed at 300 seconds |

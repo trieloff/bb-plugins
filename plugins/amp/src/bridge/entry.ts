@@ -8,7 +8,7 @@
  * below, which must run at module evaluation because the MCP child is plain
  * `node <artifact> --mcp-stdio` and nothing calls `start()` there.
  */
-import { spawn } from "node:child_process";
+import { experimental_spawnHostProcess as spawn } from "@get-bb/plugin-sdk/process";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import {
@@ -116,8 +116,8 @@ interface ManagedSession {
 interface BridgeState {
   store: SessionStore;
   oracle: OracleReports;
-  errors: AmpErrorReporter | undefined;
-  performance: AmpPerformanceReporter | undefined;
+  errors: AmpErrorReporter;
+  performance: AmpPerformanceReporter;
 }
 
 let state: BridgeState | null = null;
@@ -194,7 +194,7 @@ function threadCommand(cliPath: string) {
         { env: process.env, stdio: ["ignore", "ignore", "pipe"] },
       );
       let stderr = "";
-      child.stderr.on("data", (chunk: Buffer) => {
+      child.stderr?.on("data", (chunk: Buffer) => {
         stderr += chunk.toString();
       });
       child.on("error", (error) => {
@@ -214,7 +214,6 @@ function archiveArgv(ampThreadId: string, archived: boolean): string[] {
 
 function createOracleReports(): OracleReports {
   const reportStore = createFileOracleReportStore();
-  const completed = new Set<string>();
   return {
     begin(question) {
       const reportId = reportStore.start(question);
@@ -222,13 +221,12 @@ function createOracleReports(): OracleReports {
       return {
         reportId,
         write: (text) => {
-          completed.add(reportId);
           reportStore.complete(reportId, text, false);
         },
       };
     },
     finish(reportId, status) {
-      if (completed.delete(reportId)) return;
+      // A no-op once `write` settled the report: the store refuses a second completion.
       reportStore.complete(
         reportId,
         status === "error" ? "The Oracle call failed before producing a report." : "",
@@ -666,7 +664,7 @@ function handleResponse(message: unknown): void {
   try {
     tracker.handleToolCallResponse(message as Parameters<typeof tracker.handleToolCallResponse>[0]);
   } catch (error) {
-    state?.errors?.capture({ boundary: "host.bridge", operation: "tool/call/response", error });
+    state?.errors.capture({ boundary: "host.bridge", operation: "tool/call/response", error });
     throw error;
   }
 }
@@ -699,7 +697,7 @@ export function handleLine(line: string): void {
         await handler(request.id, request.params);
       } catch (error) {
         if (!(error instanceof BridgeRecoveryError)) {
-          state?.errors?.capture({
+          state?.errors.capture({
             boundary: "host.bridge",
             operation: request.method,
             error,
@@ -724,15 +722,15 @@ export const experimental_providerBridge = experimental_defineProviderBridge({
         performance: createAmpPerformanceReporter(context.pluginId),
       };
     } catch (error) {
-      errors?.capture({ boundary: "host.bridge", operation: "bridge/start", error });
-      void errors?.dispose(2_000);
+      errors.capture({ boundary: "host.bridge", operation: "bridge/start", error });
+      void errors.dispose(2_000);
       throw error;
     }
     shutdownBridge = createIdempotentShutdown(async () => {
       for (const threadId of Array.from(sessions.keys())) {
         dropSession(threadId, "the bridge is shutting down");
       }
-      await Promise.all([state?.errors?.dispose(2_000), state?.performance?.dispose(2_000)]);
+      await Promise.all([state?.errors.dispose(2_000), state?.performance.dispose(2_000)]);
       state = null;
     });
   },

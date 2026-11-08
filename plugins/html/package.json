@@ -55,12 +55,13 @@
     "THIRD_PARTY_NOTICES.md"
   ],
   "dependencies": {
+    "@bb-plugins/video-player": "workspace:*",
     "@bb-plugins/instructions": "workspace:*",
     "zod": "^4.4.3"
   },
   "devDependencies": {
     "@bb-plugins/ui": "workspace:*",
-    "@get-bb/plugin-sdk": "0.6.75",
+    "@get-bb/plugin-sdk": "0.6.132",
     "@testing-library/react": "16.3.2",
     "@types/node": "^22.0.0",
     "@types/react": "^19.0.0",

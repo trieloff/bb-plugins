@@ -5,7 +5,7 @@ import { tmpdir } from "node:os";
 import path from "node:path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { WhiteboardHostResolver } from "../host-resolver.ts";
-import { openLocalReviewStore } from "../vendor/review/src/review-api/local-data.ts";
+import { openLocalReviewStore } from "../review/local-data.ts";
 import { HostUnavailableError, installHostClient, invokeHost } from "./client.ts";
 import { REPO_CONTEXT_RETRY_MS, resolveRepoContextSync } from "./local-vcs.ts";
 import { defaultPullRequestDeps } from "./pull-request.ts";
@@ -157,7 +157,6 @@ describe("creating a Whiteboard from a pull request URL across hosts", () => {
 
   const open = () =>
     openLocalReviewStore(path.join(directory, "reviews.db"), {
-      manageWorkspaces: false,
       pullRequests: {
         ...defaultPullRequestDeps,
         run: async (file, args, options) =>
@@ -171,7 +170,7 @@ describe("creating a Whiteboard from a pull request URL across hosts", () => {
   const createFromUrl = (local: ReturnType<typeof open>) =>
     local.store.execute({
       commandId: randomUUID(),
-      operation: { type: "create", pullRequestUrl: url },
+      operation: { type: "create", source: "pull-request", pullRequestUrl: url },
     });
 
   it("skips a checkout whose host is offline and uses the next one", async () => {
@@ -184,7 +183,7 @@ describe("creating a Whiteboard from a pull request URL across hosts", () => {
       const created = await createFromUrl(local);
       expect(local.store.read(created.reviewId)).toMatchObject({
         title: "Add widgets",
-        pins: { repositoryId: reachable.id },
+        source: { pins: { repositoryId: reachable.id } },
       });
     } finally {
       await local.store.close();

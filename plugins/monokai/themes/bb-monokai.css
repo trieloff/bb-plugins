@@ -454,6 +454,30 @@
   background-color: var(--terminal-background);
 }
 
+/* Desktop frame outlines use half-pixel strokes. Keep the host's absent
+ * edges absent: the sidebar body and footer form one continuous card. */
+.dark [data-framed] [data-sidebar="collapsible-body"] {
+  border-left-width: 0.5px;
+}
+
+.dark [data-framed] [data-sidebar="collapsible-body"]:not(.border-t-0) {
+  border-top-width: 0.5px;
+}
+
+.dark [data-framed] [data-sidebar="collapsible-body"]:not(.border-b-0) {
+  border-bottom-width: 0.5px;
+}
+
+/* BB 0.49 moved the inset outline from ::before (now the fill) to a
+ * separate inset-edge span. A border on ::before paints currentColor. */
+.dark [data-framed] [data-sidebar="inset-edge"] {
+  border-width: 0.5px;
+}
+
+.dark [data-framed] [data-sidebar="inset"]::after {
+  width: 0.5px;
+}
+
 /* Both outer sidebars spend the shared alpha edge. The active right
  * resize handle owns that boundary, so suppress the panel border beneath it
  * instead of painting the divider twice. */
@@ -590,6 +614,12 @@
   background-clip: padding-box;
 }
 
+/* Match T3 Composer's opaque fill. The label comes from Kitchen Sink's
+ * THREAD_DETAILS_TITLE in src/app/thread-details/thread-details.tsx. */
+.dark section[aria-label="Thread details"] {
+  background: color-mix(in srgb, var(--foreground) 14%, var(--background));
+}
+
 .dark [data-promptbox] [data-promptbox-editor-scroll] {
   background-color: transparent;
   border-radius: 11px 11px 0 0;
@@ -673,19 +703,18 @@
   }
 }
 
-/* Keep the new-thread composer at the conversation footer's position. The
- * desktop column fills its scroll viewport, with homepage sections above the
- * composer. Compact home already anchors it at the bottom. Both use the same
- * 0.5rem bottom inset, explicitly overriding bb's pb-4 utility. The desktop
- * column is the page container's .mx-auto.flex-col child; compact home's root
- * is not, and it keeps its own layout. */
-.dark #root-compose-main-panel .\@container\/page > .mx-auto.flex-col {
+/* Keep the new-thread composer at the conversation footer's position in both
+ * color modes. Current home wraps it in root-compose-compact-composer; older
+ * layouts put the prompt shell directly inside the column's child. Move that
+ * outer wrapper so additional composer wrappers do not break the alignment.
+ * Homepage sections stay above it; the column keeps its 0.5rem bottom padding. */
+#root-compose-main-panel .\@container\/page > .mx-auto.flex-col {
   min-height: 100%;
   padding-bottom: 0.5rem;
 }
 
-.dark
-  #root-compose-main-panel
+#root-compose-main-panel [data-testid="root-compose-compact-composer"],
+#root-compose-main-panel
   .\@container\/page
   > div
   > [data-promptbox-shell] {
@@ -693,8 +722,8 @@
   margin-top: auto;
 }
 
-.dark [data-testid="root-compose-compact-composer"] > .bg-background,
-.dark .chat-prompt-box {
+[data-testid="root-compose-compact-composer"] > .bg-background,
+.chat-prompt-box {
   padding-bottom: 0.5rem;
 }
 
@@ -702,7 +731,7 @@
  * correct while that composer sat at the top of the column. Anchored at the
  * footer it runs off the viewport, so open it upward like the follow-up
  * composer's own menu. */
-.dark #root-compose-main-panel [data-promptbox-typeahead-menu] {
+#root-compose-main-panel [data-promptbox-typeahead-menu] {
   top: auto;
   bottom: 100%;
   margin-top: 0;
@@ -743,17 +772,29 @@
   }
 }
 
-/* bb gives empty composer placeholders font-light (300). SF Pro loses too much
- * stroke weight at phone scale, so mobile placeholders use the regular text
- * weight. Typed composer text already uses 400 and needs no override. */
-@media (max-width: 767px) {
-  .dark
-    [data-promptbox]
-    [data-promptbox-editor-content]
-    .ProseMirror
-    p.is-editor-empty:first-child::before {
-    font-weight: 400;
-  }
+/* Keep empty composers quiet without changing their accessible labels or
+ * editable text. Cover both wrapper and paragraph placeholder renderers.
+ * The touch editor retains its 16px size to prevent iOS zoom. */
+.dark [data-promptbox] [data-promptbox-editor-content]::before,
+.dark
+  [data-promptbox]
+  [data-promptbox-editor-content]
+  .ProseMirror
+  p.is-editor-empty:first-child::before {
+  content: none !important;
+}
+
+/* Approved host-markup override: show a computer for environment providers
+ * that declare Folder (project checkout and personal workspace). Retain the
+ * host's sizing, label, focus and picker behavior. Folder icons outside this
+ * trigger, other provider glyphs, spinners and chevrons keep their artwork. */
+.dark button[aria-label="Environment"][data-promptbox-shrinkable-control] svg[data-icon="Folder"] {
+  background-color: currentColor;
+  mask: url("data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='black' stroke-width='1.5' stroke-linecap='round' stroke-linejoin='round'><rect x='3' y='3' width='18' height='14' rx='2'/><path d='M12 17v4M8 21h8'/></svg>") center / contain no-repeat;
+}
+
+.dark button[aria-label="Environment"][data-promptbox-shrinkable-control] svg[data-icon="Folder"] > * {
+  visibility: hidden;
 }
 
 /* Inline images must read as pictures, not as part of the panel. Most of them
@@ -1101,7 +1142,7 @@
  * 16px, and bb's viewport meta sets no maximum-scale to stop it. bb keeps the
  * composer editor and the thread search field at 13px, so every field a phone
  * user types into sits at 16px on compact coarse-pointer layouts. The composer
- * placeholder inherits the size through its ::before. Checkbox, radio, range,
+ * placeholder is hidden separately. Checkbox, radio, range,
  * and file inputs draw no text and keep their native size. */
 @media (max-width: 767px) and (pointer: coarse) {
   .dark [data-promptbox] [data-promptbox-editor-content] .ProseMirror,

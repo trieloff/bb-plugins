@@ -20,6 +20,14 @@
       "source": "./plugins/amp"
     },
     {
+      "name": "boat-sandbox",
+      "source": "./plugins/boat-sandbox"
+    },
+    {
+      "name": "bots",
+      "source": "./plugins/bots"
+    },
+    {
       "name": "code-review",
       "source": "./plugins/code-review"
     },
@@ -48,16 +56,16 @@
       "source": "./plugins/gtd-sidebar"
     },
     {
-      "name": "html",
-      "source": "./plugins/html"
+      "name": "genui",
+      "source": "./plugins/genui"
     },
     {
       "name": "monokai",
       "source": "./plugins/monokai"
     },
     {
-      "name": "prompt-editor",
-      "source": "./plugins/prompt-editor"
+      "name": "neatlogs",
+      "source": "./plugins/neatlogs"
     },
     {
       "name": "thread-limit",
@@ -86,6 +94,10 @@
     {
       "name": "slopcop",
       "source": "./plugins/slopcop"
+    },
+    {
+      "name": "at-plugin",
+      "source": "./plugins/at-plugin"
     }
   ]
 }

@@ -1,8 +1,8 @@
 import { useCallback, useEffect, useEffectEvent, useRef, useState } from "react";
-import { useReviewContainer } from "../vendor/review/app/src/review-root-context.tsx";
-import { useRightPanelResize } from "../vendor/review/app/src/side-panel-resizer.ts";
+import { useReviewContainer } from "../review/review-root-context.tsx";
+import { useRightPanelResize } from "../review/side-panel-resizer.ts";
 
-export { DiagramTourOverlay } from "../vendor/review/app/src/diagram-tour.tsx";
+export { DiagramTourOverlay } from "../review/diagram-tour.tsx";
 
 /**
  * Upstream's tour shell (diagram-tour.tsx `useDiagramTourShell`) with focus
@@ -55,7 +55,7 @@ export function useDiagramTourShell(open: boolean, onClose: () => void) {
     if (scroller) scroller.style.overflow = "hidden";
 
     // Focusable overlay: a click on its background keeps focus (and Escape) inside.
-    overlay.tabIndex = -1;
+    overlay.setAttribute("tabindex", "-1");
     const heading = overlay.querySelector<HTMLElement>(".tour-stop.active h3");
     if (heading) heading.tabIndex = -1;
     if (inCanvas(opener)) (heading ?? overlay).focus({ preventScroll: true });

@@ -2,374 +2,221 @@ import { existsSync } from "node:fs";
 import { mkdir, readFile, writeFile } from "node:fs/promises";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
-import {
-  Activity01Icon,
-  ChatFeedbackIcon,
-  CheckListIcon,
-  DashboardSpeed02Icon,
-  Doc01Icon,
-  FileEditIcon,
-  KeyboardIcon,
-  GitBranchIcon,
-  GitPullRequestIcon,
-  KitchenUtensilsIcon,
-  LimitationIcon,
-  Layers01Icon,
-  ListSettingIcon,
-  PanelLeftIcon,
-  Settings01Icon,
-  WebDesign01Icon,
-  WhiteboardIcon,
-} from "@hugeicons/core-free-icons";
 import { workspacePlugins } from "./plugin-package";
-import { AMP_LOGO_PATHS, AMP_LOGO_VIEW_BOX } from "../plugins/amp/src/amp-brand";
-import { DEVIN_LOGO_PATHS, DEVIN_LOGO_VIEW_BOX } from "../plugins/devin/src/shared/devin-brand";
 
-// Keyed by DIRECTORY under plugins/, which scripts/plugin-package.test.ts pins
-// to the plugin id bb derives from the package name. Anchored to the repo root
-// so the script works from any working directory.
 const ROOT = fileURLToPath(new URL("..", import.meta.url));
 
-// BB 0.35's plugin icon registry uses Hugeicons nodes. In the Plugins page,
-// the container is 24px and the named glyph is 20px. Compact sidebar icons are
-// 16px with no inner scale. Keep the package version pinned in package.json.
-const settingsScale = 20 / 24;
-const settingsOffset = (24 - 24 * settingsScale) / 2;
-const themeColors = {
-  light: "oklch(44% 0 0)",
-  dark: "oklch(78% 0 0)",
-} as const;
-// BB paints installed compact assets as currentColor masks, and bb 0.40 does
-// the same for marketplace SVGs. BB 0.39 renders marketplace SVGs as images,
-// so use a neutral fallback that stays visible on both light and dark cards.
-const compactFallbackColor = "#767676";
-// A filled brand mark needs flat hex, not the stroked glyphs' currentColor.
-const brandColors = { light: "#666666", dark: "#B8B8B8" } as const;
+// Preserve the committed artwork across compact, light and dark assets.
+// Outline marks use a 24-unit grid; Devin uses its official solid 425-unit mark.
+const customIcons = new Map<string, { name: string; body: string; solid?: boolean }>([
+  [
+    "agent-instructions",
+    {
+      name: "Agent instructions",
+      body: '<path d="M15 12h-5m5-4h-5m9 9V5a2 2 0 0 0-2-2H4"/><path d="M8 21h12a2 2 0 0 0 2-2v-1a1 1 0 0 0-1-1H11a1 1 0 0 0-1 1v1a2 2 0 1 1-4 0V5a2 2 0 1 0-4 0v2a1 1 0 0 0 1 1h3"/>',
+    },
+  ],
+  [
+    "agentation",
+    {
+      name: "Agentation",
+      body: '<path d="M14 4.1L12 6M5.1 8l-2.9-.8M6 12l-1.9 2M7.2 2.2L8 5.1m1.037 4.59a.498.498 0 0 1 .653-.653l11 4.5a.5.5 0 0 1-.074.949l-4.349 1.041a1 1 0 0 0-.74.739l-1.04 4.35a.5.5 0 0 1-.95.074z"/>',
+    },
+  ],
+  [
+    "amp",
+    {
+      name: "Amp",
+      body: '<path d="M15.914 4a1.5 1.5 0 0 0-2.474-1.561l-9 9A1.5 1.5 0 0 0 5.5 14h4.002a.5.5 0 0 1 .471.666L8.086 20a1.5 1.5 0 0 0 2.475 1.56l9-9A1.5 1.5 0 0 0 18.5 10h-3.997a.5.5 0 0 1-.472-.667z"/>',
+    },
+  ],
+  [
+    "at-plugin",
+    { name: "Installed Plugin Mentions", body: '<path d="M4 9h16M4 15h16M10 3L8 21m8-18l-2 18"/>' },
+  ],
+  [
+    "boat-sandbox",
+    {
+      name: "Boat Sandbox [Experimental]",
+      body: '<path d="M10 2v15m-3 5a4 4 0 0 1-4-4a1 1 0 0 1 1-1h16a1 1 0 0 1 1 1a4 4 0 0 1-4 4zM9.159 2.46a1 1 0 0 1 1.521-.193l9.977 8.98A1 1 0 0 1 20 13H4a1 1 0 0 1-.824-1.567z"/>',
+    },
+  ],
+  [
+    "bots",
+    {
+      name: "Bots",
+      body: '<path d="M12 4V2M9 13v1m6-1v1"/><path d="M4 12a8 8 0 0 1 8-8a8 8 0 0 1 8 8v4a4 4 0 0 1-4 4H8a4 4 0 0 1-4-4z"/><path d="M2 13v2m20-2v2"/>',
+    },
+  ],
+  [
+    "code-review",
+    {
+      name: "Review",
+      body: '<circle cx="18" cy="18" r="3"/><circle cx="6" cy="6" r="3"/><path d="M13 6h3a2 2 0 0 1 2 2v7M6 9v12"/>',
+    },
+  ],
+  [
+    "devin",
+    {
+      name: "Devin",
+      body: '<path d="M70 159.333V91.3471C70 88.3592 71.594 85.5983 74.1816 84.1044L133.043 50.1205C135.631 48.6265 138.819 48.6265 141.407 50.1205L200.269 84.1044C202.856 85.5983 204.45 88.3592 204.45 91.3471V126.068C204.708 137.606 210.806 148.734 221.531 154.926C232.256 161.117 244.942 160.834 255.063 155.289L285.132 137.929C287.719 136.435 290.907 136.435 293.495 137.929L352.357 171.913C354.944 173.406 356.538 176.167 356.538 179.155V247.123C356.538 250.111 354.944 252.872 352.357 254.366L293.495 288.35C290.907 289.844 287.719 289.844 285.132 288.35L255.306 271.13C245.146 265.456 232.344 265.117 221.534 271.358C210.809 277.55 204.711 288.678 204.453 300.215V334.926C204.453 337.914 202.859 340.675 200.271 342.169L141.41 376.153C138.822 377.647 135.634 377.647 133.046 376.153L74.1845 342.169C71.5969 340.675 70.0028 337.914 70.0028 334.926V266.959C70.0029 263.971 71.5969 261.21 74.1845 259.716L133.046 225.732C135.634 224.238 138.822 224.238 141.41 225.732L171.547 243.132C181.656 248.638 194.306 248.906 205.005 242.729C215.815 236.488 221.922 225.231 222.088 213.595C221.83 202.057 215.732 189.737 205.008 183.545C194.283 177.353 181.597 177.636 171.476 183.181L141.269 200.72C138.67 202.229 135.461 202.228 132.864 200.716L74.1576 166.562C71.5835 165.065 70 162.311 70 159.333Z"/>',
+      solid: true,
+    },
+  ],
+  [
+    "dotfiles",
+    {
+      name: "Dotfiles",
+      body: '<path d="M10.3 20H4a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h3.98a2 2 0 0 1 1.69.9l.66 1.2A2 2 0 0 0 12 6h8a2 2 0 0 1 2 2v3.3m-7.695 8.23l.923-.382m0-2.296l-.923-.383m2.547-1.241l-.383-.923m.383 6.467l-.383.924m2.679-6.468l.383-.923m-.001 7.391l-.382-.924m1.624-3.92l.924-.383m-.924 2.679l.924.383"/><circle cx="18" cy="18" r="3"/>',
+    },
+  ],
+  [
+    "gcp-machine",
+    {
+      name: "GCP Machine",
+      body: '<rect width="20" height="8" x="2" y="2" rx="2" ry="2"/><rect width="20" height="8" x="2" y="14" rx="2" ry="2"/><path d="M6 6h.01M6 18h.01"/>',
+    },
+  ],
+  [
+    "genui",
+    {
+      name: "Generative UI",
+      body: '<rect width="20" height="16" x="2" y="4" rx="2"/><path d="M10 4v4M2 8h20M6 4v4"/>',
+    },
+  ],
+  [
+    "gh-stack",
+    {
+      name: "GitHub Stack",
+      body: '<path d="M12.83 2.18a2 2 0 0 0-1.66 0L2.6 6.08a1 1 0 0 0 0 1.83l8.58 3.91a2 2 0 0 0 1.66 0l8.58-3.9a1 1 0 0 0 0-1.83z"/><path d="M2 12a1 1 0 0 0 .58.91l8.6 3.91a2 2 0 0 0 1.65 0l8.58-3.9A1 1 0 0 0 22 12"/><path d="M2 17a1 1 0 0 0 .58.91l8.6 3.91a2 2 0 0 0 1.65 0l8.58-3.9A1 1 0 0 0 22 17"/>',
+    },
+  ],
+  [
+    "gitbutler",
+    {
+      name: "GitButler",
+      body: '<path d="M15 6a9 9 0 0 0-9 9V3"/><circle cx="18" cy="6" r="3"/><circle cx="6" cy="18" r="3"/>',
+    },
+  ],
+  [
+    "gtd-sidebar",
+    {
+      name: "GTD Sidebar",
+      body: '<rect width="18" height="18" x="3" y="3" rx="2"/><path d="M9 3v18"/>',
+    },
+  ],
+  [
+    "html",
+    {
+      name: "HTML visualizations",
+      body: '<path d="m18 16l4-4l-4-4M6 8l-4 4l4 4m8.5-12l-5 16"/>',
+    },
+  ],
+  [
+    "kitchen-sink",
+    {
+      name: "Kitchen Sink",
+      body: '<path d="M2 12h20m-2 0v8a2 2 0 0 1-2 2H6a2 2 0 0 1-2-2v-8m0-4l16-4M8.86 6.78l-.45-1.81a2 2 0 0 1 1.45-2.43l1.94-.48a2 2 0 0 1 2.43 1.46l.45 1.8"/>',
+    },
+  ],
+  [
+    "magic-compose",
+    {
+      name: "Magic Compose",
+      body: '<path d="m21.64 3.64l-1.28-1.28a1.21 1.21 0 0 0-1.72 0L2.36 18.64a1.21 1.21 0 0 0 0 1.72l1.28 1.28a1.2 1.2 0 0 0 1.72 0L21.64 5.36a1.2 1.2 0 0 0 0-1.72M14 7l3 3M5 6v4m14 4v4M10 2v2M7 8H3m18 8h-4M11 3H9"/>',
+    },
+  ],
+  [
+    "monokai",
+    {
+      name: "bb Monokai",
+      body: '<path d="M12 22a1 1 0 0 1 0-20a10 9 0 0 1 10 9a5 5 0 0 1-5 5h-2.25a1.75 1.75 0 0 0-1.4 2.8l.3.4a1.75 1.75 0 0 1-1.4 2.8z"/><circle cx="13.5" cy="6.5" r=".5"/><circle cx="17.5" cy="10.5" r=".5"/><circle cx="6.5" cy="12.5" r=".5"/><circle cx="8.5" cy="7.5" r=".5"/>',
+    },
+  ],
+  [
+    "scott-docs",
+    {
+      name: "Docs",
+      body: '<path d="M6 22a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h8a2.4 2.4 0 0 1 1.704.706l3.588 3.588A2.4 2.4 0 0 1 20 8v12a2 2 0 0 1-2 2z"/><path d="M14 2v5a1 1 0 0 0 1 1h5M10 9H8m8 4H8m8 4H8"/>',
+    },
+  ],
+  [
+    "scott-tasks",
+    {
+      name: "Tasks",
+      body: '<path d="M13 5h8m-8 7h8m-8 7h8M3 17l2 2l4-4"/><rect width="6" height="6" x="3" y="4" rx="1"/>',
+    },
+  ],
+  [
+    "slopcop",
+    {
+      name: "SlopCop",
+      body: '<path d="M7 18v-6a5 5 0 1 1 10 0v6M5 21a1 1 0 0 0 1 1h12a1 1 0 0 0 1-1v-1a2 2 0 0 0-2-2H7a2 2 0 0 0-2 2zm16-9h1m-3.5-7.5L18 5M2 12h1m9-10v1M4.929 4.929l.707.707M12 12v6"/>',
+    },
+  ],
+  [
+    "neatlogs",
+    {
+      name: "Neatlogs",
+      body: '<path d="M4 4v16h16"/><path d="M8 7h6M10 11h8M12 15h5"/>',
+    },
+  ],
+  [
+    "t3-composer",
+    {
+      name: "T3 Composer",
+      body: '<path d="M12 3H5a2 2 0 0 0-2 2v14a2 2 0 0 0 2 2h14a2 2 0 0 0 2-2v-7"/><path d="M18.375 2.625a1 1 0 0 1 3 3l-9.013 9.014a2 2 0 0 1-.853.505l-2.873.84a.5.5 0 0 1-.62-.62l.84-2.873a2 2 0 0 1 .506-.852z"/>',
+    },
+  ],
+  [
+    "traces",
+    {
+      name: "Traces",
+      body: '<path d="m10.586 5.414l-5.172 5.172m13.172 2.828l-5.172 5.172M6 12h12"/><circle cx="12" cy="20" r="2"/><circle cx="12" cy="4" r="2"/><circle cx="20" cy="12" r="2"/><circle cx="4" cy="12" r="2"/>',
+    },
+  ],
+  [
+    "thread-limit",
+    {
+      name: "Thread limit",
+      body: '<path d="M8 20c-.514.697-.723.94-1.145.993c-.423.053-.715-.189-1.3-.673C3.381 18.519 2 15.825 2 12.815C2 7.394 6.477 3 12 3s10 4.394 10 9.815c0 3.01-1.381 5.704-3.555 7.505c-.585.484-.877.726-1.3.673c-.422-.053-.631-.296-1.145-.993m-2.5-9.5L18 5"/><circle cx="12" cy="12" r="1.5"/>',
+    },
+  ],
+  [
+    "usage-bar",
+    {
+      name: "Usage Bar",
+      body: '<path d="m12 14l4-4M3.34 19a10 10 0 1 1 17.32 0"/>',
+    },
+  ],
+  [
+    "vimium",
+    {
+      name: "Vimium",
+      body: '<path d="M10 8h.01M12 12h.01M14 8h.01M16 12h.01M18 8h.01M6 8h.01M7 16h10m-9-4h.01"/><rect width="20" height="16" x="2" y="4" rx="2"/>',
+    },
+  ],
+  [
+    "whiteboard",
+    {
+      name: "Whiteboard",
+      body: '<path d="M2 3h20m-1 0v11a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V3m4 18l5-5l5 5"/>',
+    },
+  ],
+]);
 
-type IconNode = readonly [string, Record<string, string | number>];
-
-// BB-local icon from bb-app@0.35.1 (desktop-v0.35.1,
-// 9f4bea88dd6c7c611f4e5205a6f23b7bbaa3707f). Hugeicons free has no suitable
-// artist-palette glyph, so BB's plugin registry defines this node itself.
-const paletteIcon: readonly IconNode[] = [
-  [
-    "path",
-    {
-      d: "M21.8205 10.4127C22.062 11.8519 22.1827 12.5715 21.2423 13.9326C21.1459 14.0722 20.8966 14.3713 20.777 14.4911C19.6103 15.6586 18.4308 15.6586 16.0716 15.6586H14.1392C13.5085 15.6586 13.1931 15.6586 12.9639 15.7142C11.9586 15.9581 11.3031 16.9391 11.453 17.9755C11.4872 18.2118 11.6043 18.5085 11.8386 19.102C11.9345 19.3449 11.9824 19.4664 12.0136 19.7304C12.1292 20.7084 11.0869 21.9508 10.1158 21.9926C9.85358 22.0039 9.83681 22.0002 9.80326 21.9926C7.66174 21.51 5.66204 20.3123 4.18389 18.4421C0.736789 14.0808 1.43146 7.71364 5.73548 4.22064C10.0395 0.727643 16.323 1.43156 19.7701 5.79289C20.868 7.1819 21.5457 8.77438 21.8205 10.4127Z",
-      fill: "none",
-      fillRule: "evenodd",
-      clipRule: "evenodd",
-      stroke: "currentColor",
-      strokeLinejoin: "round",
-      strokeWidth: "1.5",
-      key: "0",
-    },
-  ],
-  [
-    "path",
-    {
-      d: "M7.36719 7.74976H7.24219M7.49219 7.74976C7.49219 7.88783 7.38026 7.99976 7.24219 7.99976C7.10412 7.99976 6.99219 7.88783 6.99219 7.74976C6.99219 7.61169 7.10412 7.49976 7.24219 7.49976C7.38026 7.49976 7.49219 7.61169 7.49219 7.74976Z",
-      stroke: "currentColor",
-      strokeLinecap: "round",
-      strokeLinejoin: "round",
-      strokeWidth: "1.5",
-      key: "1",
-    },
-  ],
-  [
-    "path",
-    {
-      d: "M7.36719 15.7498H7.24219M7.49219 15.7498C7.49219 15.8878 7.38026 15.9998 7.24219 15.9998C7.10412 15.9998 6.99219 15.8878 6.99219 15.7498C6.99219 15.6117 7.10412 15.4998 7.24219 15.4998C7.38026 15.4998 7.49219 15.6117 7.49219 15.7498Z",
-      stroke: "currentColor",
-      strokeLinecap: "round",
-      strokeLinejoin: "round",
-      strokeWidth: "1.5",
-      key: "2",
-    },
-  ],
-  [
-    "path",
-    {
-      d: "M11.8672 5.74976H11.7422M11.9922 5.74976C11.9922 5.88783 11.8803 5.99976 11.7422 5.99976C11.6041 5.99976 11.4922 5.88783 11.4922 5.74976C11.4922 5.61169 11.6041 5.49976 11.7422 5.49976C11.8803 5.49976 11.9922 5.61169 11.9922 5.74976Z",
-      stroke: "currentColor",
-      strokeLinecap: "round",
-      strokeLinejoin: "round",
-      strokeWidth: "1.5",
-      key: "3",
-    },
-  ],
-  [
-    "path",
-    {
-      d: "M16.3672 7.74976H16.2422M16.4922 7.74976C16.4922 7.88783 16.3803 7.99976 16.2422 7.99976C16.1041 7.99976 15.9922 7.88783 15.9922 7.74976C15.9922 7.61169 16.1041 7.49976 16.2422 7.49976C16.3803 7.49976 16.4922 7.61169 16.4922 7.74976Z",
-      stroke: "currentColor",
-      strokeLinecap: "round",
-      strokeLinejoin: "round",
-      strokeWidth: "1.5",
-      key: "4",
-    },
-  ],
-  [
-    "path",
-    {
-      d: "M18.3672 11.7498H18.2422M18.4922 11.7498C18.4922 11.8878 18.3803 11.9998 18.2422 11.9998C18.1041 11.9998 17.9922 11.8878 17.9922 11.7498C17.9922 11.6117 18.1041 11.4998 18.2422 11.4998C18.3803 11.4998 18.4922 11.6117 18.4922 11.7498Z",
-      stroke: "currentColor",
-      strokeLinecap: "round",
-      strokeLinejoin: "round",
-      strokeWidth: "1.5",
-      key: "5",
-    },
-  ],
-  [
-    "path",
-    {
-      d: "M5.86719 11.7498H5.74219M5.99219 11.7498C5.99219 11.8878 5.88026 11.9998 5.74219 11.9998C5.60412 11.9998 5.49219 11.8878 5.49219 11.7498C5.49219 11.6117 5.60412 11.4998 5.74219 11.4998C5.88026 11.4998 5.99219 11.6117 5.99219 11.7498Z",
-      stroke: "currentColor",
-      strokeLinecap: "round",
-      strokeLinejoin: "round",
-      strokeWidth: "1.5",
-      key: "6",
-    },
-  ],
-];
-
-const customIcons = {
-  "magic-compose": {
-    name: "Magic wand (upstream)",
-    nodes: [
-      [
-        "path",
-        {
-          d: "M11.7775 14.9258L18.2225 21.3708C18.5153 21.6636 18.6617 21.81 18.8197 21.8883C19.1202 22.0372 19.473 22.0372 19.7736 21.8883C19.9315 21.81 20.0779 21.6636 20.3708 21.3708C20.6636 21.0779 20.81 20.9315 20.8883 20.7736C21.0372 20.473 21.0372 20.1202 20.8883 19.8197C20.81 19.6617 20.6636 19.5153 20.3708 19.2225L13.9258 12.7775L11.7775 10.6292C11.4847 10.3364 11.3383 10.19 11.1803 10.1117C10.8798 9.96277 10.527 9.96277 10.2264 10.1117C10.0685 10.19 9.92207 10.3364 9.62923 10.6292C9.33638 10.9221 9.18996 11.0685 9.11169 11.2264C8.96277 11.527 8.96277 11.8798 9.11169 12.1803C9.18996 12.3383 9.33638 12.4847 9.62923 12.7775L11.7775 14.9258ZM13.9258 12.7775L11.7775 14.9258",
-          stroke: "currentColor",
-          strokeWidth: "1.5",
-          strokeLinecap: "round",
-          strokeLinejoin: "round",
-        },
-      ],
-      [
-        "path",
-        {
-          d: "M17 2L17.2948 2.7966C17.6813 3.84117 17.8746 4.36345 18.2556 4.74445C18.6366 5.12545 19.1588 5.31871 20.2034 5.70523L21 6L20.2034 6.29477C19.1588 6.68129 18.6366 6.87456 18.2556 7.25555C17.8746 7.63655 17.6813 8.15883 17.2948 9.2034L17 10L16.7052 9.2034C16.3187 8.15884 16.1254 7.63655 15.7444 7.25555C15.3634 6.87455 14.8412 6.68129 13.7966 6.29477L13 6L13.7966 5.70523C14.8412 5.31871 15.3634 5.12545 15.7444 4.74445C16.1254 4.36345 16.3187 3.84117 16.7052 2.7966L17 2Z",
-          stroke: "currentColor",
-          strokeWidth: "1.5",
-          strokeLinecap: "round",
-          strokeLinejoin: "round",
-        },
-      ],
-      [
-        "path",
-        {
-          d: "M6 4L6.22108 4.59745C6.51097 5.38087 6.65592 5.77259 6.94167 6.05834C7.22741 6.34408 7.61913 6.48903 8.40255 6.77892L9 7L8.40255 7.22108C7.61913 7.51097 7.22741 7.65592 6.94166 7.94167C6.65592 8.22741 6.51097 8.61913 6.22108 9.40255L6 10L5.77892 9.40255C5.48903 8.61913 5.34408 8.22741 5.05833 7.94167C4.77259 7.65592 4.38087 7.51097 3.59745 7.22108L3 7L3.59745 6.77892C4.38087 6.48903 4.77259 6.34408 5.05833 6.05833C5.34408 5.77259 5.48903 5.38087 5.77892 4.59745L6 4Z",
-          stroke: "currentColor",
-          strokeWidth: "1.5",
-          strokeLinecap: "round",
-          strokeLinejoin: "round",
-        },
-      ],
-    ],
-  },
-  slopcop: {
-    name: "Siren (upstream)",
-    nodes: [
-      [
-        "path",
-        {
-          d: "M7.25 15.25V12a4.75 4.75 0 0 1 9.5 0v3.25",
-          stroke: "currentColor",
-          strokeWidth: "1.5",
-          strokeLinecap: "round",
-          strokeLinejoin: "round",
-        },
-      ],
-      [
-        "rect",
-        {
-          x: "4.5",
-          y: "15.25",
-          width: "15",
-          height: "4.25",
-          rx: "1.5",
-          stroke: "currentColor",
-          strokeWidth: "1.5",
-          strokeLinecap: "round",
-          strokeLinejoin: "round",
-        },
-      ],
-      [
-        "path",
-        {
-          d: "M12 2.25v2",
-          stroke: "currentColor",
-          strokeWidth: "1.5",
-          strokeLinecap: "round",
-          strokeLinejoin: "round",
-        },
-      ],
-      [
-        "path",
-        {
-          d: "M4.9 5.4l1.4 1.4",
-          stroke: "currentColor",
-          strokeWidth: "1.5",
-          strokeLinecap: "round",
-          strokeLinejoin: "round",
-        },
-      ],
-      [
-        "path",
-        {
-          d: "M19.1 5.4l-1.4 1.4",
-          stroke: "currentColor",
-          strokeWidth: "1.5",
-          strokeLinecap: "round",
-          strokeLinejoin: "round",
-        },
-      ],
-    ],
-  },
-  "agent-instructions": {
-    name: "ListSetting",
-    nodes: ListSettingIcon,
-  },
-  agentation: {
-    name: "ChatFeedback",
-    nodes: ChatFeedbackIcon,
-  },
-  // Amp ships its own wordmark glyph, so this entry renders Sourcegraph's mark
-  // rather than a stand-in from the icon set. `src/amp-brand.ts` is the single
-  // source for those paths — the plugin writes the same art into bb's config.
-  amp: {
-    name: "Amp (brand mark)",
-    brand: { paths: AMP_LOGO_PATHS, viewBox: AMP_LOGO_VIEW_BOX },
-  },
-  // Devin's four-panel mark from Devin Desktop; `src/shared/devin-brand.ts`
-  // is the single source, shared with the plugin's composer surfaces.
-  devin: {
-    name: "Devin (brand mark)",
-    brand: { paths: DEVIN_LOGO_PATHS, viewBox: DEVIN_LOGO_VIEW_BOX },
-  },
-  "prompt-editor": {
-    name: "EditFile",
-    nodes: FileEditIcon,
-  },
-  "scott-docs": {
-    name: "Doc",
-    nodes: Doc01Icon,
-  },
-  dotfiles: {
-    name: "Settings",
-    nodes: Settings01Icon,
-  },
-  "code-review": {
-    name: "GitPullRequest",
-    nodes: GitPullRequestIcon,
-  },
-  "gh-stack": {
-    name: "Layers",
-    nodes: Layers01Icon,
-  },
-  gitbutler: {
-    name: "GitBranch",
-    nodes: GitBranchIcon,
-  },
-  // bb's own concurrency-limit plugin draws this glyph by name; the copy keeps it.
-  "thread-limit": {
-    name: "Limitation",
-    nodes: LimitationIcon,
-  },
-  "usage-bar": {
-    name: "DashboardSpeed",
-    nodes: DashboardSpeed02Icon,
-  },
-  traces: {
-    name: "Activity",
-    nodes: Activity01Icon,
-  },
-  vimium: {
-    name: "Keyboard",
-    nodes: KeyboardIcon,
-  },
-  whiteboard: {
-    name: "Whiteboard",
-    nodes: WhiteboardIcon,
-  },
-  "kitchen-sink": {
-    name: "KitchenUtensils",
-    nodes: KitchenUtensilsIcon,
-  },
-  // Upstream t3sidebar, which this plugin was forked from, declares BB's named
-  // "PanelLeft" icon; Hugeicons ships the same glyph, so the rename keeps that
-  // identity through this pipeline.
-  "gtd-sidebar": {
-    name: "PanelLeft",
-    nodes: PanelLeftIcon,
-  },
-  // Upstream bb Tasks, which this plugin was forked from, declares BB's named
-  // "ListTodo" icon, which bb maps to Hugeicons' CheckList glyph.
-  "scott-tasks": {
-    name: "CheckList",
-    nodes: CheckListIcon,
-  },
-  html: {
-    name: "WebDesign01",
-    nodes: WebDesign01Icon,
-  },
-  monokai: {
-    name: "Palette",
-    nodes: paletteIcon,
-  },
-} as const;
-
-type CustomPlugin = keyof typeof customIcons;
-
-function serializeNode([tag, properties]: IconNode): string {
-  const attributes = Object.entries(properties)
-    .filter(([name]) => name !== "key")
-    .map(([name, value]) => {
-      const attribute = name.replace(/[A-Z]/g, (letter) => `-${letter.toLowerCase()}`);
-      return `${attribute}="${value}"`;
-    })
-    .join(" ");
-  return `<${tag} ${attributes}/>`;
+function svg(body: string, color: string, solid: boolean): string {
+  if (solid)
+    return `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 425 425" fill="currentColor" color="${color}">\n  ${body}\n</svg>\n`;
+  return `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" color="${color}">\n  <g stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round">\n    ${body}\n  </g>\n</svg>\n`;
 }
 
-function brandSvg(brand: { paths: readonly string[]; viewBox: string }, color: string): string {
-  // Same shape as the glyph output: the colour lives on the <svg>, the artwork
-  // refers to it, so a host can retint the mark without rewriting paths.
-  const artwork = brand.paths.map((d) => `  <path d="${d}" fill="currentColor"/>`).join("\n");
-  return `<svg xmlns="http://www.w3.org/2000/svg" viewBox="${brand.viewBox}" color="${color}">\n${artwork}\n</svg>\n`;
-}
-
-function svg(sourceNodes: readonly IconNode[], color: string, settings: boolean): string {
-  const nodes = sourceNodes.map(serializeNode);
-  const body = nodes.map((node) => `  ${node}`).join("\n");
-  const artwork = settings
-    ? `  <g transform="translate(${settingsOffset} ${settingsOffset}) scale(${settingsScale})">\n${nodes.map((node) => `    ${node}`).join("\n")}\n  </g>`
-    : body;
-
-  return `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" color="${color}">\n${artwork}\n</svg>\n`;
-}
-
-async function expectedFiles(plugin: CustomPlugin): Promise<Map<string, string>> {
-  const entry = customIcons[plugin] as {
-    nodes?: readonly IconNode[];
-    brand?: { paths: readonly string[]; viewBox: string };
-  };
+function expectedFiles(plugin: string, body: string, solid: boolean): Map<string, string> {
   const directory = join(ROOT, "plugins", plugin, "assets");
-  if (entry.brand !== undefined) {
-    const { brand } = entry;
-    return new Map([
-      [join(directory, "icon.svg"), brandSvg(brand, compactFallbackColor)],
-      [join(directory, "logo.svg"), brandSvg(brand, brandColors.light)],
-      [join(directory, "logo-dark.svg"), brandSvg(brand, brandColors.dark)],
-    ]);
-  }
-  const nodes = entry.nodes as readonly IconNode[];
   return new Map([
-    [join(directory, "icon.svg"), svg(nodes, compactFallbackColor, false)],
-    [join(directory, "logo.svg"), svg(nodes, themeColors.light, true)],
-    [join(directory, "logo-dark.svg"), svg(nodes, themeColors.dark, true)],
+    [join(directory, "icon.svg"), svg(body, "#767676", solid)],
+    [join(directory, "logo.svg"), svg(body, "oklch(44% 0 0)", solid)],
+    [join(directory, "logo-dark.svg"), svg(body, "oklch(72% 0 0)", solid)],
   ]);
 }
 
@@ -398,14 +245,14 @@ const errors: string[] = [];
 // A plugin added without an entry above would keep whatever art it was born
 // with, and nothing else here would notice.
 for (const { directory } of workspacePlugins(ROOT)) {
-  if (!(directory in customIcons)) {
+  if (!customIcons.has(directory)) {
     errors.push(`plugins/${directory}: no entry in customIcons in scripts/plugin-icons.ts`);
   }
 }
 
-for (const plugin of Object.keys(customIcons) as CustomPlugin[]) {
+for (const [plugin, { name, body, solid = false }] of customIcons) {
   errors.push(...(await validateManifest(plugin, "./assets/icon.svg")));
-  for (const [path, expected] of await expectedFiles(plugin)) {
+  for (const [path, expected] of expectedFiles(plugin, body, solid)) {
     if (check) {
       const actual = existsSync(path) ? await readFile(path, "utf8") : "";
       if (actual !== expected) errors.push(`${path}: not generated by scripts/plugin-icons.ts`);
@@ -414,7 +261,7 @@ for (const plugin of Object.keys(customIcons) as CustomPlugin[]) {
       await writeFile(path, expected);
     }
   }
-  console.log(`${plugin.padEnd(16)} ${customIcons[plugin].name}`);
+  console.log(`${plugin.padEnd(16)} ${name}`);
 }
 
 if (errors.length > 0) {
@@ -423,5 +270,5 @@ if (errors.length > 0) {
 }
 
 console.log(
-  `\n${check ? "Checked manifests and generated bytes" : "Generated plugin icons"} using BB's 20-in-24 settings layout and pinned Hugeicons nodes.`,
+  `\n${check ? "Checked manifests and generated bytes" : "Generated plugin icons"} using BB's rounded 24px outline style.`,
 );

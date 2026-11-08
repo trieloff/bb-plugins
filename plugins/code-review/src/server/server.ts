@@ -1,4 +1,6 @@
+import { makePluginRuntime } from "@bb-plugins/effect-bridge";
 import { defineCli, defineRpcContract, type BbPluginApi } from "@get-bb/plugin-sdk";
+import { Context, FiberSet, Layer } from "effect";
 import { playbook } from "./command/playbook.ts";
 import { prompt } from "./command/prompt.ts";
 import threeKitSource, { THREE_KIT_ETAG } from "../../vendor/three-kit.ts";
@@ -6,11 +8,14 @@ import { BLOB_PATH, THREE_KIT_PATH } from "../shared/blob-url.ts";
 import { publishActivity } from "./lib/activity.ts";
 import { serveBlob } from "./lib/blob-route.ts";
 import { createBlobReader } from "./lib/blobs.ts";
+import { createBranchFinder } from "./lib/branches.ts";
 import type { CodeReviewContext, CodeReviewServices } from "./lib/context.ts";
-import { createGitHub } from "./lib/gh.ts";
+import { createGitHub, execGh } from "./lib/gh.ts";
+import { forgetLanded, watchLanded } from "./lib/landed.ts";
 import { createPrWatcher } from "./lib/pr-watch.ts";
 import { createStore } from "./lib/store.ts";
 import { reviewSkills } from "./lib/review-scope.ts";
+import { type Run, type Share, shareIn } from "./lib/run.ts";
 import { createUnityPreviews } from "./lib/unity-preview.ts";
 import { addDraftComment, addDraftCommentContract } from "./rpc/add-draft-comment.ts";
 import { agentActivity, agentActivityContract } from "./rpc/agent-activity.ts";
@@ -20,6 +25,7 @@ import { setBranchViewed, setBranchViewedContract } from "./rpc/set-branch-viewe
 import { changedFiles, changedFilesContract } from "./rpc/changed-files.ts";
 import { checks, checksContract } from "./rpc/checks.ts";
 import { fileBlobs, fileBlobsContract } from "./rpc/file-blobs.ts";
+import { landed, landedContract } from "./rpc/landed.ts";
 import { deleteDraft, deleteDraftContract } from "./rpc/delete-draft.ts";
 import { discardReview, discardReviewContract } from "./rpc/discard-review.ts";
 import { editDraft, editDraftContract } from "./rpc/edit-draft.ts";
@@ -44,12 +50,14 @@ import { setViewed, setViewedContract } from "./rpc/set-viewed.ts";
 import { startFix, startFixContract } from "./rpc/start-fix.ts";
 import { startLocalReview, startLocalReviewContract } from "./rpc/start-local-review.ts";
 import { startReview, startReviewContract } from "./rpc/start-review.ts";
+import { shipGroupPrompt, shipGroupPromptContract } from "./rpc/ship-group-prompt.ts";
 import { status, statusContract } from "./rpc/status.ts";
 import { stopPrWatch, stopPrWatchContract } from "./rpc/stop-pr-watch.ts";
 import { submitReview, submitReviewContract } from "./rpc/submit-review.ts";
 import { unityPreview, unityPreviewContract } from "./rpc/unity-preview.ts";
 import { reportFindings, reportFindingsEnabled } from "./tools/report-findings.ts";
 import { shareChanges } from "./tools/share-changes.ts";
+import { shareLanded, shareLandedEnabled } from "./tools/share-landed.ts";
 import { watchPr, watchPrEnabled } from "./tools/watch-pr.ts";
 
 export const contract = defineRpcContract({
@@ -78,6 +86,7 @@ export const contract = defineRpcContract({
   localBranches: localBranchesContract,
   localChanges: localChangesContract,
   sharedComparison: sharedComparisonContract,
+  shipGroupPrompt: shipGroupPromptContract,
   branchActivity: branchActivityContract,
   branchReviewed: branchReviewedContract,
   setBranchViewed: setBranchViewedContract,
@@ -86,22 +95,36 @@ export const contract = defineRpcContract({
   unityPreview: unityPreviewContract,
   prWatches: prWatchesContract,
   stopPrWatch: stopPrWatchContract,
+  landed: landedContract,
 });
 
-function createServices(bb: BbPluginApi): CodeReviewServices {
-  const github = createGitHub();
-  const blobs = createBlobReader({ bb, github });
+/** Fibers the plugin owns, for shared reads that outlive the call that started them. */
+class SharedReads extends Context.Service<SharedReads, FiberSet.FiberSet<unknown, unknown>>()(
+  "code-review/SharedReads",
+) {}
+
+/**
+ * The plugin's collaborators, whose Effects `run` runs and whose shared reads
+ * `share` awaits, so unloading the plugin stops them.
+ */
+function createServices(bb: BbPluginApi, run: Run, share: Share): CodeReviewServices {
+  const github = createGitHub(execGh, Date.now, run, share);
+  const blobs = createBlobReader({ bb, github, run, share });
+  const store = createStore(bb.storage.kv);
   return {
     github,
-    store: createStore(bb.storage.kv),
+    store,
     blobs,
-    unity: createUnityPreviews(blobs),
+    unity: createUnityPreviews(blobs, run),
     watcher: createPrWatcher({ bb, github }),
+    branches: createBranchFinder({ bb, store, run }),
   };
 }
 
 export default async function plugin(bb: BbPluginApi): Promise<void> {
-  const ctx: CodeReviewContext = Object.freeze({ bb, ...createServices(bb) });
+  const runtime = await makePluginRuntime(bb, Layer.effect(SharedReads, FiberSet.make()));
+  const share = shareIn(await runtime.run(SharedReads));
+  const ctx: CodeReviewContext = Object.freeze({ bb, ...createServices(bb, runtime.run, share) });
   const { store, blobs, watcher } = ctx;
   bb.rpc.register(contract, {
     status: () => status(ctx),
@@ -129,6 +152,7 @@ export default async function plugin(bb: BbPluginApi): Promise<void> {
     localBranches: () => localBranches(ctx),
     localChanges: (input) => localChanges(ctx, input),
     sharedComparison: (input) => sharedComparison(ctx, input),
+    shipGroupPrompt,
     branchActivity: (input) => branchActivity(ctx, input),
     branchReviewed: (input) => branchReviewed(ctx, input),
     setBranchViewed: (input) => setBranchViewed(ctx, input),
@@ -137,6 +161,7 @@ export default async function plugin(bb: BbPluginApi): Promise<void> {
     unityPreview: (input) => unityPreview(ctx, input),
     prWatches: (input) => prWatches(ctx, input),
     stopPrWatch: (input) => stopPrWatch(ctx, input),
+    landed: (input) => landed(ctx, input),
   });
   bb.cli.register(
     defineCli({
@@ -148,12 +173,14 @@ export default async function plugin(bb: BbPluginApi): Promise<void> {
   bb.agents.registerTool(reportFindings(ctx));
   bb.agents.registerTool(shareChanges(ctx));
   bb.agents.registerTool(watchPr(ctx));
-  // Review threads get the findings tool; authors get the watch tool and the skills.
+  bb.agents.registerTool(shareLanded(ctx));
+  // Review threads get the findings tool; authors get the watch and landed tools and the skills.
   bb.agents.configure((session) => ({
     tools: [
       ...(reportFindingsEnabled(session) ? ["code_review_report_findings"] : []),
       "code_review_share_changes",
       ...(watchPrEnabled(session) ? ["code_review_watch_pr"] : []),
+      ...(shareLandedEnabled(session) ? ["code_review_share_landed"] : []),
     ],
     skills: reviewSkills(session),
   }));
@@ -179,8 +206,12 @@ export default async function plugin(bb: BbPluginApi): Promise<void> {
   };
   bb.events.on("thread.idle", settled);
   bb.events.on("thread.failed", settled);
-  const gone = ({ thread }: { thread: { id: string } }) => watcher.forget(thread.id);
+  const gone = async ({ thread }: { thread: { id: string } }) => {
+    await Promise.all([watcher.forget(thread.id), forgetLanded(ctx, thread.id)]);
+  };
   bb.events.on("thread.archived", gone);
   bb.events.on("thread.deleted", gone);
-  bb.background.service("pr-watch", { start: (signal) => watcher.run(signal) });
+  bb.background.service("pr-watch", { start: runtime.service(watcher.watching) });
+  // Listed work that lands after the agent's turn still launches the thread's title.
+  bb.background.service("landed", { start: runtime.service(watchLanded(ctx)) });
 }

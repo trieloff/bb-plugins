@@ -10,8 +10,8 @@ import {
   installDatabase,
   installDatabaseOpener,
 } from "./sqlite.ts";
-import { ACTIVITY_TTL_MS } from "./vendor/review/src/review-api/activity.ts";
-import { type ReviewProviders, ReviewStore } from "./vendor/review/src/review-api/store.ts";
+import { ACTIVITY_TTL_MS } from "./review/activity.ts";
+import { type ReviewProviders, ReviewStore } from "./review/store.ts";
 
 type Db = InstanceType<typeof NodeDatabaseSync>;
 
@@ -53,9 +53,6 @@ const scenarios: Record<string, (db: Db) => unknown> = {
   "binding undefined throws": (db) =>
     // @ts-expect-error -- deliberately unbindable: upstream must never rely on it
     outcome(() => db.prepare("SELECT ? v").get(undefined)),
-  "binding a boolean throws": (db) =>
-    // @ts-expect-error -- deliberately unbindable: upstream must never rely on it
-    outcome(() => db.prepare("SELECT ?, ? v").get(1, true)),
   "named parameters bind": (db) => ({ ...db.prepare("SELECT :a v").get({ a: 1 }) }),
   "a syntax error throws": (db) => outcome(() => db.exec("SELEC 1")),
   "a unique violation throws": (db) => {
@@ -86,6 +83,21 @@ describe("DatabaseSync over better-sqlite3", () => {
     const scenario = scenarios[name]!;
     const expected = scenario(new NodeDatabaseSync(":memory:"));
     expect(scenario(new DatabaseSync(":memory:"))).toEqual(expected);
+  });
+
+  // node:sqlite binds booleans from Node 24.21 but throws on Node 22, which bb
+  // still supports, so the adapter keeps Node 22's result on every Node.
+  it("throws Node 22's error for a boolean on every Node", () => {
+    installDatabaseOpener((path, options) => new BetterSqlite3(path, options));
+    const db = new DatabaseSync(":memory:");
+    // @ts-expect-error -- deliberately unbindable: upstream must never rely on it
+    expect(outcome(() => db.prepare("SELECT ?, ? v").get(1, true))).toEqual({
+      error: {
+        name: "TypeError",
+        message: "Provided value cannot be bound to SQLite parameter 2.",
+        code: "ERR_INVALID_ARG_TYPE",
+      },
+    });
   });
 
   it("pins the node:sqlite results the adapter reproduces", () => {
@@ -176,7 +188,7 @@ describe("ReviewStore on bb.storage.database()", () => {
     const { db, store, harness } = storeOnBb();
     const command = {
       commandId: randomUUID(),
-      operation: { type: "create", title: "Replay", pins },
+      operation: { type: "create", source: "pins", title: "Replay", pins },
     };
     const first = await store.execute(command);
     expect(first).toMatchObject({ version: 0 });
@@ -202,7 +214,7 @@ describe("ReviewStore on bb.storage.database()", () => {
     const { store, harness } = storeOnBb();
     const { reviewId } = await store.execute({
       commandId: randomUUID(),
-      operation: { type: "create", title: "Lease", pins },
+      operation: { type: "create", source: "pins", title: "Lease", pins },
     });
     const owner = randomUUID();
     const other = randomUUID();
@@ -219,7 +231,7 @@ describe("ReviewStore on bb.storage.database()", () => {
     await expect(rename(other, "Taken")).rejects.toMatchObject({
       status: 409,
       message:
-        "This review is being authored by another session. Wait for it to finish or expire, then begin your own session.",
+        "This Whiteboard is being authored by another session. Wait for it to finish or expire, then begin your own session.",
     });
     vi.advanceTimersByTime(1);
     expect(store.activity.read(reviewId)).toEqual({ workingCount: 0, expiresAt: null });
@@ -238,7 +250,7 @@ describe("ReviewStore on bb.storage.database()", () => {
 
     const { reviewId } = await store.execute({
       commandId: randomUUID(),
-      operation: { type: "create", title: "Doomed", pins },
+      operation: { type: "create", source: "pins", title: "Doomed", pins },
     });
     await store.execute({
       commandId: randomUUID(),

@@ -29,6 +29,8 @@ import {
   TASK_STATUSES,
   ULID_PATTERN,
   type Attachment,
+  type AttachmentOwner,
+  type DisplayComment,
   type Folder,
   type Label,
   type Project,
@@ -481,6 +483,12 @@ async function listTaskAttachments(
     ).attachments,
     ...comments.flatMap((comment) => comment.attachments),
   ];
+}
+
+// An agent comment shows as its thread; only it has a provider column.
+function commentAuthorColumns(comment: DisplayComment): [author: string, provider: string] {
+  if (comment.source.kind !== "agent") return [comment.authorName, "-"];
+  return [comment.source.threadTitle ?? comment.authorName, comment.source.provider?.name ?? "-"];
 }
 
 async function listPresets(domain: TasksDomain): Promise<Preset[]> {
@@ -1162,7 +1170,7 @@ export function registerTasksCli(
               for (const source of attachSources) {
                 try {
                   const attachment = await saveAttachmentFromBytes(store.tasks, source.bytes, {
-                    taskId: task.id,
+                    owner: { kind: "task", taskId: task.id },
                     fileName: attachmentFileName(source.path),
                   });
                   publishAttachmentChanged(bb, store.tasks, attachment);
@@ -1391,7 +1399,7 @@ export function registerTasksCli(
                   labels,
                   subtasks,
                   // Comment files stay under their comment, so each appears once.
-                  attachments: attachments.filter((attachment) => attachment.commentId === null),
+                  attachments: attachments.filter((attachment) => attachment.owner.kind === "task"),
                   taskThreads,
                   pullRequests,
                   pullRequestUnavailableThreadIds: unavailableThreadIds,
@@ -1459,9 +1467,8 @@ export function registerTasksCli(
                   ["TIME", "KIND", "AUTHOR", "PROVIDER", "BODY"],
                   comments.map((comment) => [
                     comment.createdAt,
-                    comment.kind,
-                    comment.threadTitle ?? comment.authorName,
-                    comment.provider?.name ?? "-",
+                    comment.source.kind,
+                    ...commentAuthorColumns(comment),
                     comment.body,
                   ]),
                   "(none)",
@@ -1673,10 +1680,8 @@ export function registerTasksCli(
               }
               const comment = await createComment(bb, store, {
                 taskId: task.id,
-                kind: ctx.threadId ? "agent" : "user",
+                source: ctx.threadId ? { kind: "agent", threadId: ctx.threadId } : { kind: "user" },
                 authorName: input.options.author ?? taskAuthor(ctx),
-                presetName: null,
-                threadId: ctx.threadId ?? null,
                 body,
                 notify: input.options.notify,
               });
@@ -1815,14 +1820,14 @@ export function registerTasksCli(
                   code: "comment_not_found",
                 });
               }
-              const owner = comment
-                ? { commentId: comment.id }
-                : { taskId: (await resolveTask(domain, ownerAddress)).id };
+              const owner: AttachmentOwner = comment
+                ? { kind: "comment", commentId: comment.id }
+                : { kind: "task", taskId: (await resolveTask(domain, ownerAddress)).id };
               const machine = await resolveClientMachine(bb, domain, input.options.machine, ctx);
               const sourcePath = clientPath(machine, input.options.file);
               const content = await readAttachmentSource(bb, machine.hostId, sourcePath);
               const attachment = await saveAttachmentFromBytes(store.tasks, content, {
-                ...owner,
+                owner,
                 fileName: input.options.name ?? attachmentFileName(sourcePath),
               });
               publishAttachmentChanged(bb, store.tasks, attachment);

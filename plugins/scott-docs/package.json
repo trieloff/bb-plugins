@@ -29,6 +29,9 @@
     "path-policy.ts",
     "app.tsx",
     "document-session.ts",
+    "contract.ts",
+    "markdown-blocks.ts",
+    "raw-html.ts",
     "proposal-diff.ts",
     "proposals.ts",
     "markdown-document.ts",
@@ -38,11 +41,13 @@
     "skills",
     "README.md",
     "LICENSE",
-    "THIRD_PARTY_NOTICES.md"
+    "THIRD_PARTY_NOTICES.md",
+    "editor.css",
+    "editor.css.d.ts"
   ],
   "engines": {
-    "bb": ">=0.47.0 <1.0.0",
-    "bbPluginSdk": ">=0.6.75"
+    "bb": ">=0.48.0 <1.0.0",
+    "bbPluginSdk": ">=0.6.94"
   },
   "bb": {
     "name": "Docs",
@@ -52,6 +57,9 @@
       "logo": {
         "light": "./assets/logo.svg",
         "dark": "./assets/logo-dark.svg"
+      },
+      "experimental_icons": {
+        "plugin": "./assets/icon.svg"
       }
     },
     "server": "./server.ts",
@@ -75,7 +83,7 @@
     "test": "vitest run --config vitest.config.ts"
   },
   "devDependencies": {
-    "@get-bb/plugin-sdk": "0.6.75",
+    "@get-bb/plugin-sdk": "0.6.132",
     "@testing-library/dom": "^10.4.1",
     "@testing-library/react": "^16.3.2",
     "@types/better-sqlite3": "^7.6.12",
@@ -120,6 +128,9 @@
     "diff": "^9.0.0",
     "tiptap-markdown": "^0.8.10",
     "yaml": "^2.8.2",
-    "zod": "^4.3.6"
+    "zod": "^4.3.6",
+    "@bb-plugins/markdown-editor": "workspace:*",
+    "effect": "4.1.0",
+    "@bb-plugins/effect-bridge": "workspace:*"
   }
 }

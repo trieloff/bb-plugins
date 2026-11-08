@@ -4,7 +4,8 @@
 // @ampcode/sdk code. `createAmpExecute` produces the `AmpExecuteFn` the
 // conversation layer consumes, so everything above this module stays
 // protocol-level.
-import { spawn, type ChildProcess } from "node:child_process";
+import type { ChildProcess } from "node:child_process";
+import { experimental_spawnHostProcess as spawn } from "@get-bb/plugin-sdk/process";
 import { once } from "node:events";
 import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { homedir, tmpdir } from "node:os";
@@ -63,7 +64,7 @@ export type AmpExecuteFn = (args: {
   prompt: AmpExecutePrompt;
   signal?: AbortSignal;
   options?: AmpExecuteOptions;
-  trace?: AmpExecutionTrace;
+  trace: AmpExecutionTrace;
 }) => AsyncIterable<unknown>;
 
 export function createUserMessage(text: string): AmpUserInputMessage {
@@ -240,14 +241,14 @@ async function* runAmp(
   prompt: AmpExecutePrompt,
   signal: AbortSignal | undefined,
   options: AmpExecuteOptions,
-  trace: AmpExecutionTrace | undefined,
+  trace: AmpExecutionTrace,
 ): AsyncGenerator<unknown, void, undefined> {
   signal?.throwIfAborted();
   const reported = new Set<string>();
   const checkpoint = (name: AmpStartupCheckpoint): void => {
     if (reported.has(name)) return;
     reported.add(name);
-    trace?.checkpoint(name);
+    trace.checkpoint(name);
   };
   checkpoint("execute_entered");
   const env = { ...process.env, ...options.env };

@@ -1,0 +1,38 @@
+/* The model picker, then its effort word reading on from the name: "Opus 5.5 High".
+   Each is its own pill with app.css's symmetric padding and hover.
+   Scoped under [data-t3-model-controls] so these rules outrank app.css's control pills,
+   which load after this file. */
+[data-t3-composer-controls] [data-t3-model-controls] [data-t3-model-picker-trigger],
+[data-t3-composer-controls] [data-t3-model-controls] [data-t3-traits-trigger] {
+  display: inline-flex;
+  align-items: center;
+}
+
+/* Quieter than the model name. */
+[data-t3-composer][data-promptbox]
+  [data-t3-composer-controls]
+  [data-t3-model-controls]
+  [data-t3-traits-word] {
+  color: color-mix(in srgb, var(--foreground) 48%, transparent);
+}
+
+[data-t3-composer][data-promptbox]
+  [data-t3-composer-controls]
+  [data-t3-model-controls]
+  [data-t3-traits-word]:is(:hover, :focus-visible, [data-state="open"]) {
+  color: var(--foreground);
+}
+
+/* A narrow composer reads the effort word in the model name's colour. */
+@container t3-composer (max-width: 520px) {
+  [data-t3-composer][data-promptbox]
+    [data-t3-composer-controls]
+    [data-t3-model-controls]
+    [data-t3-traits-word] {
+    color: var(--foreground);
+  }
+}
+
+[data-t3-model-controls][data-pending] > button {
+  opacity: 0.64;
+}

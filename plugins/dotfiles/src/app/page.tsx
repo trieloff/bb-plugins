@@ -1,3 +1,5 @@
+import { instructionLink } from "./instruction-link.ts";
+import { UrlLink } from "@get-bb/plugin-sdk/app";
 import type { ReactElement } from "react";
 import type { PluginNavPanelProps } from "@get-bb/plugin-sdk/app";
 import { Button } from "@/components/ui/button";
@@ -34,14 +36,15 @@ function DotfilesPageBody(props: PluginNavPanelProps): ReactElement {
       </div>
     );
   }
-  if (!overview.data.repoExists) {
+  if (overview.data.state === "noRepository") {
     return (
       <div className="flex h-full flex-col items-center justify-center gap-2 p-6 text-center">
         <p className="text-sm text-foreground">
           No dotfiles repository at {overview.data.repoPath} on {overview.data.host.name}.
         </p>
         <p className="text-sm text-muted-foreground">
-          Pick another machine in the Files tab, or set repoPath in the Dotfiles plugin settings.
+          Pick another machine in the sidebar's Files section, or set repoPath in the Dotfiles
+          plugin settings.
         </p>
       </div>
     );
@@ -49,11 +52,20 @@ function DotfilesPageBody(props: PluginNavPanelProps): ReactElement {
   if (nav.path === null) {
     return (
       <div className="flex h-full items-center justify-center text-sm text-muted-foreground">
-        Select a file in the Files or Workflows tab.
+        Select a file in the sidebar's Files or Workflows section.
       </div>
     );
   }
   const { host: machine } = overview.data;
+  const instructionHref = instructionLink(nav.path, machine.id, overview.data.repoPath);
+  if (instructionHref)
+    return (
+      <div className="p-6 text-sm">
+        <UrlLink className="text-primary underline" href={instructionHref}>
+          Edit instructions and skills in Agent Instructions
+        </UrlLink>
+      </div>
+    );
   return <FileView key={`${machine.id}:${nav.path}`} host={machine} path={nav.path} />;
 }
 
@@ -74,6 +86,13 @@ function RepoStatusBadgeBody(): ReactElement | null {
     return (
       <span className="truncate text-xs text-muted-foreground">
         {overview.data.host.name} · offline
+      </span>
+    );
+  }
+  if (overview.data.state === "noRepository") {
+    return (
+      <span className="truncate text-xs text-muted-foreground">
+        {overview.data.host.name} · no repository
       </span>
     );
   }

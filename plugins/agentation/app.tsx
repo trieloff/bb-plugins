@@ -37,16 +37,23 @@ async function toggleToolbar(): Promise<void> {
 
 export default definePluginApp((app) => {
   let toolbarToggle = Promise.resolve();
+  function queueToolbarToggle(): Promise<void> {
+    toolbarToggle = toolbarToggle.then(toggleToolbar);
+    return toolbarToggle;
+  }
+
+  app.commands.register({
+    id: "toggle-feedback-mode",
+    title: FEEDBACK_MODE_LABEL,
+    run: queueToolbarToggle,
+  });
 
   app.experimental_sidebarFooter.register({
     kind: "action",
     id: "toggle-toolbar",
     label: FEEDBACK_MODE_LABEL,
     icon: "ChatFeedback",
-    onActivate() {
-      toolbarToggle = toolbarToggle.then(toggleToolbar);
-      return toolbarToggle;
-    },
+    onActivate: queueToolbarToggle,
   });
 
   app.slots.experimental_appOverlay({
@@ -63,7 +70,7 @@ export default definePluginApp((app) => {
   app.slots.navPanel({
     id: "annotations",
     title: "Agentation",
-    icon: "ChatFeedback",
+    icon: "agentation/plugin",
     path: "annotations",
     component: AnnotationPanel,
     headerContent: AnnotationPanelHeader,

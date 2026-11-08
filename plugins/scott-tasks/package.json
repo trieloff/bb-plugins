@@ -26,8 +26,8 @@
     "THIRD_PARTY_NOTICES.md"
   ],
   "engines": {
-    "bb": ">=0.47.0 <1.0.0",
-    "bbPluginSdk": ">=0.6.75"
+    "bb": ">=0.48.0 <1.0.0",
+    "bbPluginSdk": ">=0.6.94"
   },
   "bb": {
     "name": "Tasks",
@@ -37,6 +37,9 @@
       "logo": {
         "light": "./assets/logo.svg",
         "dark": "./assets/logo-dark.svg"
+      },
+      "experimental_icons": {
+        "plugin": "./assets/icon.svg"
       }
     },
     "server": "./server.ts",
@@ -55,7 +58,7 @@
     "test": "vitest run --config vitest.config.ts"
   },
   "devDependencies": {
-    "@get-bb/plugin-sdk": "0.6.75",
+    "@get-bb/plugin-sdk": "0.6.132",
     "@radix-ui/react-context-menu": "^2.3.3",
     "@radix-ui/react-popover": "^1.1.19",
     "@radix-ui/react-select": "^2.3.3",
@@ -66,7 +69,7 @@
     "@types/node": "^22.0.0",
     "@types/react": "^19.0.0",
     "@types/react-dom": "^19.0.0",
-    "better-sqlite3": "12.10.0",
+    "better-sqlite3": "12.11.1",
     "class-variance-authority": "^0.7.1",
     "clsx": "^2.1.1",
     "cron-parser": "^5.5.0",
@@ -108,6 +111,7 @@
     "cmdk": "^1.1.1",
     "tiptap-markdown": "^0.8.10",
     "zod": "^4.3.6",
-    "zustand": "^5.0.16"
+    "zustand": "^5.0.16",
+    "@bb-plugins/markdown-editor": "workspace:*"
   }
 }

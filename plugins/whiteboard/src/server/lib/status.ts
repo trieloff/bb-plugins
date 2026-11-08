@@ -1,6 +1,6 @@
 import type { BbPluginApi } from "@get-bb/plugin-sdk";
 import packageJson from "../../../package.json" with { type: "json" };
-import type { JsonObject } from "../../shared/vendor/json/src/index.ts";
+import type { JsonObject } from "../../shared/json/index.ts";
 
 /** The plugin's own version: what `appVersion` reports to agents and panels. */
 export const PLUGIN_VERSION: string = packageJson.version;
@@ -8,7 +8,7 @@ export const PLUGIN_VERSION: string = packageJson.version;
 /**
  * The `status` callback `createReviewApi` receives: which server this is, for
  * `whiteboard_status` (design §3.7). Same keys, in the same order, as
- * upstream Desktop's status (`desktop-server.ts:260-272`); `http.ts` adds
+ * upstream Desktop's status (`desktop-server.ts:260-272`); `api.ts` adds
  * `desktopAvailable`.
  *
  * - `key` is "stable", one of the values the verbatim tool description names.

@@ -419,6 +419,8 @@ export const pullRequestSchema = z.object({
   commitCount: z.number(),
   reviewDecision: reviewDecisionSchema.nullable(),
   mergeable: z.enum(["mergeable", "conflicting", "unknown"]),
+  mergeStateStatus: z.string().nullable().default(null),
+  canMerge: z.boolean().default(false),
   labels: z.array(z.object({ name: z.string(), color: z.string() })),
   viewer: z.object({
     login: z.string(),
@@ -704,8 +706,8 @@ export const reviewRunSchema = z.object({
   /** The diff bb reviewed, which the findings' line numbers count in. */
   headRefOid: z.string(),
   baseRefName: z.string(),
-  /** Set once the review agent reports. Null while it is still reviewing. */
-  reportedAt: z.string().nullable(),
+  /** When the review agent reported. A review still under way has no run; its thread says so. */
+  reportedAt: z.string(),
   summary: z.string().nullable(),
   findings: z.array(findingSchema),
 });

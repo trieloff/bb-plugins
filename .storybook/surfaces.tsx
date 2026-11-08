@@ -1,25 +1,13 @@
+import type { JsonValue, PluginMachineProviderInputsChange } from "@get-bb/plugin-sdk/app";
 import type { CapturedPluginApp } from "@get-bb/plugin-sdk/testing/app";
+import { useCallback, useState } from "react";
 
-export function nav(app: CapturedPluginApp, subPath = "", tab?: string) {
+/** A nav panel's page, or with `"sidebar"` the left sidebar bb shows while that page is open. */
+export function nav(app: CapturedPluginApp, subPath = "", surface?: "sidebar") {
   const panel = app.navPanels[0];
-  if (tab) {
-    const target = app.tabs.find(
-      (
-        item,
-      ): item is Extract<CapturedPluginApp["tabs"][number], { context: { kind: "nav-panel" } }> =>
-        item.id === tab && item.context.kind === "nav-panel" && item.context.panelId === panel?.id,
-    );
-    if (!target || target.context.kind !== "nav-panel")
-      throw new Error(`Missing navigation tab registration: ${tab}`);
-    if (target.availability === "action") {
-      const Component = target.component;
-      return <Component subPath={subPath} params={target.params ?? null} />;
-    }
-    const Component = target.component;
-    return <Component subPath={subPath} />;
-  }
   if (!panel) throw new Error("Missing navigation registration: main");
-  const Component = panel.component;
+  const Component = surface === "sidebar" ? panel.experimental_sidebar : panel.component;
+  if (!Component) throw new Error(`Missing navigation ${surface ?? "page"} registration`);
   return <Component subPath={subPath} />;
 }
 export function settings(app: CapturedPluginApp) {
@@ -59,7 +47,28 @@ export function composerAction(app: CapturedPluginApp, id: string) {
   );
 }
 
+export function machineProviderInputs(app: CapturedPluginApp, machineProviderId: string) {
+  const Component = app.machineProviderInputs.find(
+    (item) => item.machineProviderId === machineProviderId,
+  )?.component;
+  if (!Component) throw new Error(`Missing machine provider inputs: ${machineProviderId}`);
+  return <MachineProviderInputsHost component={Component} />;
+}
+
+/** Holds the submitted value the way the machine picker does, so choices show. */
+function MachineProviderInputsHost({
+  component: Component,
+}: {
+  component: CapturedPluginApp["machineProviderInputs"][number]["component"];
+}) {
+  const [value, setValue] = useState<JsonValue | null>(null);
+  const onChange = useCallback((next: PluginMachineProviderInputsChange) => {
+    if (next.status === "ready") setValue(next.value);
+  }, []);
+  return <Component value={value} onChange={onChange} />;
+}
+
 /** CSS scopes required by each plugin's own presentation components. */
-export function previewSurfaceClass(title: string): string | undefined {
+export function previewSurfaceClass(_title: string): string | undefined {
   return undefined;
 }

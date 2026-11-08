@@ -43,7 +43,7 @@ bb slopcop rules add \
   --repo owner/repo \
   --project my-project \
   --paths "src/auth/**,src/payments/**" \
-  --prompt "Review the diff for auth and payment issues. Post findings with gh pr review --comment."
+  --prompt "Review the diff for auth and payment issues."
 
 bb slopcop check security-sweep 482   # would it match? if not, exactly why not
 bb slopcop dispatch security-sweep 482
@@ -74,6 +74,14 @@ bb plugin config slopcop set defaultThreadSection "Automated reviews"
 ```
 
 Clear the setting to create review threads without a section.
+
+SlopCop settles (archives) a review thread once it verifies the review on GitHub or
+records the shadow review. Failed runs, runs that posted nothing, and runs with
+attribution problems stay open for you to inspect. To keep every thread open:
+
+```sh
+bb plugin config slopcop set settleFinishedThreads false
+```
 
 ## Design notes
 
@@ -190,20 +198,22 @@ Two consequences worth knowing:
 
 ## Commands
 
-|                                                           |                                                 |
-| --------------------------------------------------------- | ----------------------------------------------- |
-| `bb slopcop rules`                                        | List rules                                      |
-| `bb slopcop rules add\|edit <rule>`                       | Create or update (see flags below)              |
-| `bb slopcop rules enable\|disable\|rm <rule>`             | Toggle or delete                                |
-| `bb slopcop check <rule> <number> [--issue]`              | Dry run — match, or the exact reason it did not |
-| `bb slopcop dispatch <rule> <number> [--issue] [--force]` | Run now                                         |
-| `bb slopcop runs [--rule <r>] [--limit N]`                | Recent runs                                     |
-| `bb slopcop show [run-id]`                                | A run and the review body it produced           |
-| `bb slopcop verify [run-id]`                              | Re-check a live run's comments against GitHub   |
-| `bb slopcop status`                                       | gh auth, watched repos, poll interval           |
+|                                                            |                                                 |
+| ---------------------------------------------------------- | ----------------------------------------------- |
+| `bb slopcop rules`                                         | List rules                                      |
+| `bb slopcop rules add\|edit <rule>`                        | Create or update (see flags below)              |
+| `bb slopcop rules enable\|disable\|rm <rule>`              | Toggle or delete                                |
+| `bb slopcop check <rule> <number> [--issue]`               | Dry run — match, or the exact reason it did not |
+| `bb slopcop dispatch <rule> <number> [--issue] [--force]`  | Run now                                         |
+| `bb slopcop runs [--rule <r>] [--limit N]`                 | Recent runs                                     |
+| `bb slopcop show [run-id]`                                 | A run and the review body it produced           |
+| `bb slopcop verify [run-id]`                               | Re-check a live run's comments against GitHub   |
+| `bb slopcop review [number] --event <verdict> --body <md>` | Submit one PR review with inline comments       |
+| `bb slopcop status`                                        | gh auth, watched repos, poll interval           |
 
 Plugin settings: `defaultThreadSection` accepts a BB thread section name or ID.
-SlopCop fails a run with a clear error if that section no longer exists. `botGhPath`
+SlopCop fails a run with a clear error if that section no longer exists.
+`settleFinishedThreads` (on by default) archives cleanly finished review threads. `botGhPath`
 switches every GitHub call to a bot identity — see above.
 
 Rule flags: `--name --repo --project --provider --model --reasoning --permission
@@ -263,10 +273,12 @@ polling starts when the trigger becomes active, so old comments do not run it.
 
 ### Run statuses
 
-`shadowed` · `commented` · `commented_partial` / `commented_unmarked` /
-`commented_unattributed` (posted, attribution degraded) · `no_comment` (finished
-without posting) · `skipped` (matched nothing, e.g. blocked by the trust gate) ·
-`failed`.
+`shadowed` (shadow review produced, nothing posted) · `commented` (verified on
+GitHub by marker) · `commented_partial` / `commented_unmarked` /
+`commented_unattributed` (posted but attribution degraded — the prompt contract
+slipped) · `no_comment` (thread finished without posting) · `skipped` (a rule
+matched nothing, e.g. blocked by the trust gate) · `failed` (the thread errored, or
+was archived or deleted before it reported).
 
 ## Development
 

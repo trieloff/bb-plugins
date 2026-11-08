@@ -40,6 +40,7 @@ import {
   threadIdFromPath,
   type DirectShortcut,
 } from "./direct-shortcuts.ts";
+import { runProviderShortcut } from "./provider-shortcuts.ts";
 import { createScroller } from "./scroller.ts";
 import { mountArchiveUndo } from "./archive-undo.ts";
 import {
@@ -267,11 +268,18 @@ const WINDOWED_THREAD_SELECTOR = "[data-sidebar-windowed-nav]";
 // commands skip them, so stepping does too.
 const THREAD_OVERFLOW_SELECTOR = "[data-sidebar-overflow='true']";
 
-let openWindowedThread: ((threadId: string) => void) | null = null;
+/** BB's own navigation, for destinations with no link on screen to click. */
+export interface BbNavigation {
+  /** Opens a windowed-out sidebar row. */
+  readonly openThread: (threadId: string) => void;
+  readonly openCheatsheet: () => void;
+}
 
-/** The app overlay supplies BB's own navigation for rows without a mounted link. */
-export function setWindowedThreadOpener(opener: ((threadId: string) => void) | null): void {
-  openWindowedThread = opener;
+let bbNavigation: BbNavigation | null = null;
+
+/** The app overlay supplies BB's navigation while it is mounted. */
+export function setBbNavigation(navigation: BbNavigation | null): void {
+  bbNavigation = navigation;
 }
 
 // gtd-sidebar parks a settle button beside each inbox row's anchor. It only
@@ -607,6 +615,7 @@ export function mountLinkHints(context: PluginContentScriptContext): PluginConte
     refocusComposer: boolean,
     scopeKind: ScopedKind,
   ): void {
+    escapePrefixUntil = 0;
     const layer = document.createElement("div");
     layer.className = "vimium-hint-layer";
     const hints = targets.map((target, index): Hint => {
@@ -671,7 +680,9 @@ export function mountLinkHints(context: PluginContentScriptContext): PluginConte
     return true;
   }
 
+  let dismissingLayer = false;
   function dispatchEscape(): void {
+    dismissingLayer = true;
     document.dispatchEvent(
       new KeyboardEvent("keydown", {
         key: "Escape",
@@ -680,6 +691,7 @@ export function mountLinkHints(context: PluginContentScriptContext): PluginConte
         cancelable: true,
       }),
     );
+    dismissingLayer = false;
   }
 
   // A click outside or an app-level Escape unmounts the popup without any key
@@ -758,6 +770,10 @@ export function mountLinkHints(context: PluginContentScriptContext): PluginConte
       }
       case "thread-search":
         return openThreadSearch();
+      case "cheatsheet":
+        if (bbNavigation === null) return false;
+        bbNavigation.openCheatsheet();
+        return true;
       case "control": {
         const control = findControl(shortcut.selector);
         if (control === null) return false;
@@ -776,8 +792,8 @@ export function mountLinkHints(context: PluginContentScriptContext): PluginConte
         if (row === undefined) return false;
         if (row.element) activate(row.element);
         else {
-          if (openWindowedThread === null) return false;
-          openWindowedThread(row.id);
+          if (bbNavigation === null) return false;
+          bbNavigation.openThread(row.id);
         }
         return true;
       }
@@ -832,7 +848,75 @@ export function mountLinkHints(context: PluginContentScriptContext): PluginConte
     }
   }
 
+  let escapePrefixUntil = 0;
+  let sequenceKey: string | null = null;
+
+  function openAgentation(): boolean {
+    const toolbar = document
+      .querySelector("agentation-toolbar")
+      ?.shadowRoot?.querySelector<HTMLElement>("[data-agentation-toolbar]");
+    if (toolbar && toolbar.style.display !== "none") return true;
+    return runDirectShortcut({
+      kind: "control",
+      selector: 'button[aria-label="Toggle Agentation feedback mode"]',
+    });
+  }
+
   function onKeydown(event: KeyboardEvent): void {
+    const originalTarget = event.composedPath()[0] ?? event.target;
+    const target = originalTarget instanceof Element ? originalTarget : document.activeElement;
+    const acceptsSequence =
+      !target?.closest(".xterm") &&
+      (!isEditableEvent(event) || target?.closest(COMPOSER_SELECTOR) !== null);
+    if (!acceptsSequence) escapePrefixUntil = 0;
+    if (acceptsSequence && event.repeat && event.key === sequenceKey) {
+      event.preventDefault();
+      event.stopImmediatePropagation();
+      return;
+    }
+    if (!event.repeat) sequenceKey = null;
+    if (
+      !dismissingLayer &&
+      acceptsSequence &&
+      mode.kind === "idle" &&
+      nativePickerPopups().length === 0 &&
+      event.key === "Escape" &&
+      !event.ctrlKey &&
+      !event.metaKey &&
+      !event.altKey &&
+      !event.repeat
+    ) {
+      escapePrefixUntil = Date.now() + 1500;
+    } else if (!["Shift", "Control", "Meta", "Alt"].includes(event.key)) {
+      const prefixed = Date.now() < escapePrefixUntil;
+      escapePrefixUntil = 0;
+      const action =
+        event.key === "a"
+          ? "agentation"
+          : event.key === "m"
+            ? "provider"
+            : event.key === "r"
+              ? "reasoning"
+              : event.key === ";"
+                ? "speed"
+                : null;
+      if (
+        acceptsSequence &&
+        prefixed &&
+        action &&
+        !event.ctrlKey &&
+        !event.metaKey &&
+        !event.altKey &&
+        !event.repeat &&
+        (action === "agentation" ? openAgentation() : runProviderShortcut(action))
+      ) {
+        sequenceKey = event.key;
+        exitIfActive();
+        event.preventDefault();
+        event.stopImmediatePropagation();
+        return;
+      }
+    }
     scroller.noteKeydown({ code: event.code, repeat: event.repeat });
     if (mode.kind === "idle" && !isForceChord(event) && nativePickerPopups().length > 0) {
       followModelEnter(event);
@@ -848,7 +932,9 @@ export function mountLinkHints(context: PluginContentScriptContext): PluginConte
         editableTarget: isEditableEvent(event),
       });
       if (shortcut !== null) {
-        if (shortcut.kind === "undo-archive" && event.repeat) return;
+        // A held key repeats; neither one-shot action should run again.
+        if ((shortcut.kind === "undo-archive" || shortcut.kind === "cheatsheet") && event.repeat)
+          return;
         // A shortcut with nothing to act on leaves the key to bb.
         if (!runDirectShortcut(shortcut)) return;
         event.preventDefault();
@@ -1049,6 +1135,7 @@ export function mountLinkHints(context: PluginContentScriptContext): PluginConte
   }
 
   function onClick(event: MouseEvent): void {
+    escapePrefixUntil = 0;
     if (!(event.target instanceof Element)) return;
     const modelTrigger = modelTriggers().find((trigger) =>
       trigger.contains(event.target instanceof Node ? event.target : null),
@@ -1084,10 +1171,13 @@ export function mountLinkHints(context: PluginContentScriptContext): PluginConte
   }
 
   function onKeyup(event: KeyboardEvent): void {
+    if (sequenceKey === event.key) sequenceKey = null;
     scroller.noteKeyup(event.code);
   }
 
   function onBlur(): void {
+    escapePrefixUntil = 0;
+    sequenceKey = null;
     scroller.cancel();
     exitIfActive();
   }

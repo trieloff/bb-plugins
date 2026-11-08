@@ -1,3 +1,4 @@
+import { MarkdownEditor, type MarkdownEditorHandle } from "@bb-plugins/markdown-editor";
 import { useEffect, useRef, useState } from "react";
 import type { FormEvent } from "react";
 import {
@@ -38,7 +39,6 @@ import {
 } from "./components/ui/dialog.tsx";
 import { CONTROL_HOVER_TRANSITION } from "./components/ui/motion.ts";
 import { Skeleton } from "./components/ui/skeleton.tsx";
-import { Textarea } from "./components/ui/textarea.tsx";
 import { FindingCard, REVEAL_EVENT, sortFindings } from "./finding.tsx";
 import type { RevealDetail } from "./finding.tsx";
 import { PANEL_PATH, plural, relativeTime, shortSha } from "./format.ts";
@@ -304,7 +304,7 @@ function InstructionsForm({ onDone }: { onDone: () => void }) {
 
 function InstructionsEditor({ initial, onDone }: { initial: string; onDone: () => void }) {
   const [text, setText] = useState(initial);
-  const field = useRef<HTMLTextAreaElement>(null);
+  const field = useRef<MarkdownEditorHandle>(null);
   // The text arrives after the dialog has placed focus, so it is moved here.
   useEffect(() => field.current?.focus(), []);
   const save = useRpcMutation("setReviewInstructions", {
@@ -321,7 +321,7 @@ function InstructionsEditor({ initial, onDone }: { initial: string; onDone: () =
   };
   return (
     <form className="flex flex-col gap-3" onSubmit={submit}>
-      <Textarea
+      <MarkdownEditor
         ref={field}
         aria-label="Review instructions"
         className="h-56 resize-y font-mono text-xs leading-relaxed"
@@ -330,13 +330,16 @@ function InstructionsEditor({ initial, onDone }: { initial: string; onDone: () =
         }
         value={text}
         maxLength={INSTRUCTIONS_MAX}
-        onChange={(event) => setText(event.target.value)}
+        onChange={setText}
         onKeyDown={(event) => {
-          if (event.key === "Enter" && (event.metaKey || event.ctrlKey)) submit();
+          if (event.key === "Enter" && (event.metaKey || event.ctrlKey)) {
+            event.preventDefault();
+            submit();
+          }
         }}
       />
       {save.isError ? <Notice tone="error">{errorText(save.error)}</Notice> : null}
-      <DialogFooter className="items-center gap-2 sm:space-x-0">
+      <DialogFooter className="items-center gap-2">
         <span className="me-auto text-[11px] tabular-nums text-muted-foreground">
           {text.length.toLocaleString()} / {INSTRUCTIONS_MAX.toLocaleString()}
         </span>
@@ -410,15 +413,7 @@ export function FindingsCard(target: ReviewTarget) {
         {running && running.threadId !== run?.threadId ? (
           <Reviewing headRefOid={subject.revision.headRefOid} />
         ) : null}
-        {run ? (
-          <ReviewBody
-            run={run}
-            busy={runThread ? isBusy(runThread) : false}
-            stale={stale}
-            pr={subject.pr}
-            onReveal={reveal}
-          />
-        ) : null}
+        {run ? <ReviewBody run={run} stale={stale} pr={subject.pr} onReveal={reveal} /> : null}
       </div>
     </Section>
   );
@@ -440,21 +435,16 @@ function OpenThreadLink({ thread }: { thread: LinkedThread | null }) {
   );
 }
 
-/** Said while a review runs: of the head, named when an older review's findings sit below. */
-function Reviewing({ headRefOid }: { headRefOid?: string }) {
+/** Said while a review of the head runs. An older review's findings may sit below it. */
+function Reviewing({ headRefOid }: { headRefOid: string }) {
   return (
     <output className="flex items-center gap-1.5 text-muted-foreground">
       <Icon name="Loading" className="size-3 shrink-0 motion-safe:animate-spin" aria-hidden />
       <span>
-        bb is reviewing
-        {headRefOid ? (
-          <>
-            {" "}
-            <span className="font-mono" translate="no">
-              {shortSha(headRefOid)}
-            </span>
-          </>
-        ) : null}
+        bb is reviewing{" "}
+        <span className="font-mono" translate="no">
+          {shortSha(headRefOid)}
+        </span>
         . Findings appear here when it reports.
       </span>
     </output>
@@ -486,12 +476,8 @@ function ReviewMeta({
       <span translate="no" className="font-mono" title="The commit bb reviewed">
         {shortSha(run.headRefOid)}
       </span>
-      {run.reportedAt ? (
-        <>
-          <span aria-hidden>·</span>
-          <Timestamp iso={run.reportedAt} />
-        </>
-      ) : null}
+      <span aria-hidden>·</span>
+      <Timestamp iso={run.reportedAt} />
       {stale ? (
         <span
           className="inline-flex h-4.5 items-center rounded-full bg-surface-attention px-1.5 text-[11px] font-semibold text-warning-text"
@@ -506,29 +492,16 @@ function ReviewMeta({
 
 function ReviewBody({
   run,
-  busy,
   stale,
   pr,
   onReveal,
 }: {
   run: ReviewRun;
-  /** The run's own thread is still working. */
-  busy: boolean;
   stale: boolean;
   /** The pull request findings can be drafted on. None for a branch. */
   pr: PullRequest | null;
   onReveal: (finding: Finding) => void;
 }) {
-  if (run.reportedAt === null) {
-    return busy ? (
-      <Reviewing />
-    ) : (
-      <p className="text-muted-foreground">
-        The review ended without reporting findings. Open the thread to see what happened, or start
-        another review.
-      </p>
-    );
-  }
   const findings = sortFindings(run.findings);
   return (
     <>
