@@ -186,70 +186,10 @@
     "source": "set: (value: number) => void scrolls.push(value),"
   },
   {
-    "filename": "plugins/gtd-sidebar/components/inbox/inline-rename.tsx",
-    "code": "react(refs)",
-    "message": "Cannot access refs during render",
-    "source": "const [store] = useState(() => createRenameStore(rename));"
-  },
-  {
-    "filename": "plugins/gtd-sidebar/components/inbox/inline-rename.tsx",
-    "code": "react(refs)",
-    "message": "Cannot access refs during render",
-    "source": "rename.current = renameThread;"
-  },
-  {
-    "filename": "plugins/gtd-sidebar/components/inbox/slim-row.tsx",
-    "code": "react(set-state-in-effect)",
-    "message": "Calling setState synchronously within an effect can trigger cascading renders",
-    "source": "if (!isCompactViewport) setMenuOpen(false);"
-  },
-  {
-    "filename": "plugins/gtd-sidebar/components/inbox/thread-card.tsx",
-    "code": "react(set-state-in-effect)",
-    "message": "Calling setState synchronously within an effect can trigger cascading renders",
-    "source": "if (!isCompactViewport) setMenuOpen(false);"
-  },
-  {
-    "filename": "plugins/gtd-sidebar/components/inbox/thread-inbox.tsx",
-    "code": "react(refs)",
-    "message": "Cannot access refs during render",
-    "source": "previous.current = retainUnchangedThreads(previous.current, threads);"
-  },
-  {
-    "filename": "plugins/gtd-sidebar/components/inbox/thread-inbox.tsx",
-    "code": "react(refs)",
-    "message": "Cannot access refs during render",
-    "source": "previous.current = retainUnchangedThreads(previous.current, threads);"
-  },
-  {
-    "filename": "plugins/gtd-sidebar/components/inbox/thread-inbox.tsx",
-    "code": "react(refs)",
-    "message": "Cannot access refs during render",
-    "source": "return previous.current;"
-  },
-  {
-    "filename": "plugins/gtd-sidebar/components/inbox/thread-inbox.tsx",
-    "code": "react(set-state-in-effect)",
-    "message": "Calling setState synchronously within an effect can trigger cascading renders",
-    "source": "useEffect(() => setProjectOrderOverride(null), [projectOrder]);"
-  },
-  {
     "filename": "plugins/gtd-sidebar/hooks/use-background-command-ages.ts",
     "code": "react(set-state-in-effect)",
     "message": "Calling setState synchronously within an effect can trigger cascading renders",
     "source": "setStarts((current) => {"
-  },
-  {
-    "filename": "plugins/gtd-sidebar/hooks/use-inbox-window.ts",
-    "code": "react(incompatible-library)",
-    "message": "Use of incompatible library",
-    "source": "const virtualizer = useVirtualizer<HTMLElement, Element>({"
-  },
-  {
-    "filename": "plugins/gtd-sidebar/hooks/use-lifecycle.ts",
-    "code": "react(set-state-in-effect)",
-    "message": "Calling setState synchronously within an effect can trigger cascading renders",
-    "source": "setNow(armedAt);"
   },
   {
     "filename": "plugins/gtd-sidebar/hooks/use-thread-pull-requests.ts",
@@ -268,18 +208,6 @@
     "code": "react(refs)",
     "message": "Cannot access refs during render",
     "source": "schedule.current = (immediate = false) => {"
-  },
-  {
-    "filename": "plugins/gtd-sidebar/test/machine-colors.test.ts",
-    "code": "eslint(no-unused-vars)",
-    "message": "Variable 'fixtureRoster' is declared but never used. Unused variables should start with a '_'.",
-    "source": "const fixtureRoster = rosterOf(6, 42);"
-  },
-  {
-    "filename": "plugins/gtd-sidebar/test/use-lifecycle.test.ts",
-    "code": "react(purity)",
-    "message": "Cannot call impure function during render",
-    "source": "{ onClick: () => lifecycle.snooze(\"t\", Date.now() + 60_000) },"
   },
   {
     "filename": "plugins/html/src/app/app.tsx",

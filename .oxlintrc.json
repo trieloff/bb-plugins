@@ -56,6 +56,20 @@
       }
     },
     {
+      "files": [
+        "packages/ui/src/breadcrumb.tsx",
+        "packages/ui/src/button-group.tsx",
+        "packages/ui/src/dropdown-menu.tsx",
+        "packages/ui/src/field.tsx",
+        "packages/ui/src/input-group.tsx",
+        "packages/ui/src/responsive-overlay.tsx",
+        "packages/ui/src/select.tsx"
+      ],
+      "rules": {
+        "jsx-a11y/prefer-tag-over-role": "off"
+      }
+    },
+    {
       "files": ["plugins/scott-docs/components/ui/**"],
       "rules": {
         "jsx-a11y/prefer-tag-over-role": "off"
