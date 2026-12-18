@@ -212,6 +212,9 @@
   --control-background: {{layer.subtle}};
   --control-primary: {{layer.selected}};
   --control-primary-hover: {{layer.active}};
+  /* The fill is a translucent ink layer, so its label keeps the ink, as
+   * bb's own filled buttons do; consumers fall back to --background. */
+  --control-primary-foreground: var(--foreground);
 
   --surface-recessed: {{layer.subtle}};
   --surface-recessed-solid: {{solid.recessed}};

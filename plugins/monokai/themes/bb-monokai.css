@@ -214,6 +214,9 @@
   --control-background: #e3e3dd0a;
   --control-primary: #e3e3dd24;
   --control-primary-hover: #e3e3dd33;
+  /* The fill is a translucent ink layer, so its label keeps the ink, as
+   * bb's own filled buttons do; consumers fall back to --background. */
+  --control-primary-foreground: var(--foreground);
 
   --surface-recessed: #e3e3dd0a;
   --surface-recessed-solid: #1d1d1d;
