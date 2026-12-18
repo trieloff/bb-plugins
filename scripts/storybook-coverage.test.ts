@@ -33,7 +33,9 @@ const surfaces: Record<string, Record<string, string[]>> = {
     workspace: ["StackLane", "BranchActions", "Conflicts"],
     history: ["OperationHistory"],
   },
-  "gtd-sidebar": { threads: ["ThreadCard"], "bot-cards": ["BotRow", "PinnedBotGrid"] },
+  // Upstream's bb 0.52 sidebar dropped gtd-sidebar's stories (and Bots);
+  // the plugin is covered by its own React suites until stories return.
+  "gtd-sidebar": {},
   html: { tweaks: ["TweakPanel"] },
   genui: { gallery: ["../app", "nav"] },
   "kitchen-sink": { "thread-details": ["../src/app/app"] },
